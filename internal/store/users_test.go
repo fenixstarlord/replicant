@@ -1,0 +1,231 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	iss    = "https://accounts.google.com"
+	domain = "studio.example"
+)
+
+func fileStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func mustInvite(t *testing.T, s *Store, email string) {
+	t.Helper()
+	if _, err := s.Invite(context.Background(), email, "", domain, "host", 3, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInviteAndSignIn(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	s := fileStore(t)
+
+	if _, _, err := s.SignIn(ctx, iss, "colleague", "sam@studio.example", now); !errors.Is(err, ErrNotInvited) {
+		t.Fatalf("uninvited: %v", err)
+	}
+	if us, _ := s.ListUsers(ctx, now); len(us) != 0 {
+		t.Fatal("a denied sign-in created an account")
+	}
+
+	mustInvite(t, s, " Ana@Studio.example ")
+	id, claimed, err := s.SignIn(ctx, iss, "ana", "ANA@studio.example", now)
+	if err != nil || !claimed {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	// The email was renamed; the subject, and so the person, is the same.
+	again, claimed, err := s.SignIn(ctx, iss, "ana", "ana.b@studio.example", now)
+	if err != nil || claimed || again != id {
+		t.Fatalf("rename: %s %v %v, want %s", again, claimed, err, id)
+	}
+	us, _ := s.ListUsers(ctx, now)
+	if len(us) != 1 || us[0].Email != "ana.b@studio.example" {
+		t.Errorf("users = %+v", us)
+	}
+	// Either address now held by another account gets nothing: the
+	// invitation was used, and email never identifies anyone.
+	for _, email := range []string{"ana@studio.example", "ana.b@studio.example"} {
+		if _, _, err := s.SignIn(ctx, iss, "newcomer", email, now); !errors.Is(err, ErrNotInvited) {
+			t.Errorf("reassigned %s: %v", email, err)
+		}
+	}
+	// The same subject from another issuer is another account.
+	if _, _, err := s.SignIn(ctx, "https://evil.example", "ana", "ana@studio.example", now); !errors.Is(err, ErrNotInvited) {
+		t.Errorf("other issuer: %v", err)
+	}
+}
+
+func TestInvitationRules(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	s := fileStore(t)
+	for _, bad := range []string{"", "ana", "ana@other.example", "ana@evilstudio.example", "Ana <ana@studio.example>", "ana@studio.example.evil.example"} {
+		if _, err := s.Invite(ctx, bad, "", domain, "host", 3, now); !errors.Is(err, ErrInvalidEmail) {
+			t.Errorf("Invite(%q) = %v", bad, err)
+		}
+	}
+	mustInvite(t, s, "a@studio.example")
+	if _, err := s.Invite(ctx, "a@studio.example", "", domain, "host", 3, now); !errors.Is(err, ErrEmailInUse) {
+		t.Errorf("duplicate: %v", err)
+	}
+	mustInvite(t, s, "b@studio.example")
+	mustInvite(t, s, "c@studio.example")
+	if _, err := s.Invite(ctx, "d@studio.example", "", domain, "host", 3, now); !errors.Is(err, ErrUserLimit) {
+		t.Errorf("fourth seat: %v", err)
+	}
+	inv, _ := s.ListInvitations(ctx, now)
+	if err := s.RevokeInvitation(ctx, inv[0].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.SignIn(ctx, iss, "a", "a@studio.example", now); !errors.Is(err, ErrNotInvited) {
+		t.Errorf("revoked invitation: %v", err)
+	}
+	late := now.Add(InviteTTL)
+	if _, _, err := s.SignIn(ctx, iss, "b", "b@studio.example", late); !errors.Is(err, ErrNotInvited) {
+		t.Errorf("expired invitation: %v", err)
+	}
+	if _, err := s.Invite(ctx, "b@studio.example", "", domain, "host", 3, late); err != nil {
+		t.Errorf("re-invite after expiry: %v", err)
+	}
+}
+
+// Many callbacks race for one invitation; exactly one may win.
+func TestInvitationClaimedOnce(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	s := fileStore(t)
+	mustInvite(t, s, "a@studio.example")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := 0
+	for i := range 8 {
+		wg.Go(func() {
+			_, _, err := s.SignIn(ctx, iss, string(rune('a'+i)), "a@studio.example", now)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				won++
+			} else if !errors.Is(err, ErrNotInvited) {
+				t.Errorf("loser got %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if us, _ := s.ListUsers(ctx, now); won != 1 || len(us) != 1 {
+		t.Errorf("winners = %d, users = %d", won, len(us))
+	}
+}
+
+func TestDisableEnableRelink(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	s := fileStore(t)
+	mustInvite(t, s, "a@studio.example")
+	id, _, err := s.SignIn(ctx, iss, "old", "a@studio.example", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := s.CreateSession(ctx, SessionUser, id, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableUser(ctx, id, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResolveSession(ctx, tok, time.Hour, time.Hour, true, now); !errors.Is(err, ErrNoSession) {
+		t.Errorf("session survived disabling: %v", err)
+	}
+	if _, _, err := s.SignIn(ctx, iss, "old", "a@studio.example", now); !errors.Is(err, ErrUserDisabled) {
+		t.Errorf("disabled sign-in: %v", err)
+	}
+	if _, err := s.CreateSession(ctx, SessionUser, id, time.Hour, now); !errors.Is(err, ErrUserDisabled) {
+		t.Errorf("session for a disabled owner: %v", err)
+	}
+	// Inviting the address again does not revive the disabled account.
+	mustInvite(t, s, "a@studio.example")
+	if _, _, err := s.SignIn(ctx, iss, "old", "a@studio.example", now); !errors.Is(err, ErrUserDisabled) {
+		t.Errorf("disabled sign-in with a new invitation: %v", err)
+	}
+	inv, _ := s.ListInvitations(ctx, now)
+	s.RevokeInvitation(ctx, inv[0].ID, now)
+
+	if err := s.EnableUser(ctx, id, 3, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResolveSession(ctx, tok, time.Hour, time.Hour, true, now); !errors.Is(err, ErrNoSession) {
+		t.Error("enabling revived an old session")
+	}
+	// Relink: a new subject for the same person, then the old one is out.
+	if _, err := s.Relink(ctx, id, "a@studio.example", domain, "host", now); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.SignIn(ctx, iss, "new", "a@studio.example", now)
+	if err != nil || got != id {
+		t.Fatalf("relink: %s %v", got, err)
+	}
+	if _, _, err := s.SignIn(ctx, iss, "old", "a@studio.example", now); !errors.Is(err, ErrNotInvited) {
+		t.Errorf("old binding after relink: %v", err)
+	}
+	if _, err := s.Relink(ctx, "usr_nope", "x@studio.example", domain, "host", now); !errors.Is(err, ErrNoSuchUser) {
+		t.Errorf("relink unknown: %v", err)
+	}
+}
+
+func TestSessionLimits(t *testing.T) {
+	ctx, now := context.Background(), time.Now().Truncate(time.Second)
+	s := fileStore(t)
+	idle := 10 * time.Minute
+	tok, err := s.CreateSession(ctx, SessionEmergency, "", time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := func(at time.Duration, touch bool) bool {
+		_, err := s.ResolveSession(ctx, tok, time.Hour, idle, touch, now.Add(at))
+		return err == nil
+	}
+	if !ok(9*time.Minute, true) || !ok(18*time.Minute, false) {
+		t.Fatal("active session refused")
+	}
+	if ok(19*time.Minute, true) {
+		t.Error("polling at 18m kept an idle session alive")
+	}
+	if _, err := s.DB.Exec(`UPDATE web_sessions SET last_seen_at = ?`, ts(now.Add(55*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	if !ok(59*time.Minute, false) || ok(time.Hour, false) {
+		t.Error("absolute limit ignored")
+	}
+}
+
+// Session rows must not travel with backups.
+func TestBackupHasNoSessions(t *testing.T) {
+	ctx := context.Background()
+	s := fileStore(t)
+	if _, err := s.CreateSession(ctx, SessionEmergency, "", time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "b.db")
+	if err := s.Backup(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	var n int
+	if err := b.DB.QueryRow(`SELECT count(*) FROM web_sessions`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("sessions in backup = %d, %v", n, err)
+	}
+}

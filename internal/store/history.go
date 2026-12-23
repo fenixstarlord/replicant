@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -77,8 +79,17 @@ func (s *Store) Backup(ctx context.Context, path string) error {
 		return err
 	}
 	// VACUUM INTO refuses to overwrite; the caller picks a fresh name.
-	_, err = s.DB.ExecContext(ctx, `VACUUM INTO ?`, abs)
-	return err
+	if _, err = s.DB.ExecContext(ctx, `VACUUM INTO ?`, abs); err != nil {
+		return err
+	}
+	// Web sessions stay out of backups, so restoring one cannot bring back a
+	// session that was revoked after it was written.
+	db, err := sql.Open("sqlite", "file:"+abs)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `DELETE FROM web_sessions`)
+	return errors.Join(err, db.Close())
 }
 
 // BackupName returns a timestamped backup file name.

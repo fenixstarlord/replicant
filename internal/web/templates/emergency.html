@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="max-w-sm mx-auto mt-16 card bg-base-100 border border-base-300">
+  <div class="card-body">
+    <h1 class="card-title">Emergency access</h1>
+    <p class="muted text-sm">Only for when Google sign-in is down or nobody can get in. Every attempt is recorded and may alert the administrators.</p>
+    {{if .Error}}<div role="alert" class="alert alert-error text-sm">{{.Error}}</div>{{end}}
+    <div role="alert" class="alert alert-warning text-sm" id="insecure" hidden>This page is not on a secure connection, so the login can't work. Use {{.Origin}}, or an SSH tunnel to http://localhost.</div>
+    <form method="post" action="/login/emergency" class="flex flex-col gap-3 mt-2" autocomplete="off">
+      <label class="form-control"><span class="label-text mb-1">Emergency password</span><input type="password" name="password" class="input input-bordered" required autofocus autocomplete="off"></label>
+      <label class="form-control"><span class="label-text mb-1">Authenticator code</span><input name="code" class="input input-bordered mono" inputmode="numeric" pattern="[0-9 ]{6,7}" required autocomplete="one-time-code"></label>
+      <button class="btn" id="submit">Use emergency access</button>
+    </form>
+    <p class="text-xs mt-4"><a href="/login" class="link link-hover muted">Back to login</a></p>
+  </div>
+</div>
+<script>
+if (!window.isSecureContext) {
+  document.getElementById('insecure').hidden = false;
+  document.getElementById('submit').disabled = true;
+}
+</script>
+{{end}}

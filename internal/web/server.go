@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,11 +27,12 @@ type Config struct {
 	SessionSecret string // optional; auto-generated and persisted if empty
 	DataDir       string // where uploads are spooled
 	Version       string
-	MaxUploadSize int64     // bytes; 0 means 4 GiB
-	Sched         Scheduler // server-side scans; nil disables the section
-	Listen        string    // listen address, for the port in connection strings
-	PublicURL     string    // REPLICANT_PUBLIC_URL: address clients use; overrides detection
-	Open          bool      // REPLICANT_AUTH=open: no password, no API keys (loopback only; see main)
+	MaxUploadSize int64      // bytes; 0 means 4 GiB
+	Sched         Scheduler  // server-side scans; nil disables the section
+	Listen        string     // listen address, for the port in connection strings
+	PublicURL     string     // REPLICANT_PUBLIC_URL: address clients use; overrides detection
+	Open          bool       // REPLICANT_AUTH=open: no password, no API keys (loopback only; see main)
+	SSO           *SSOConfig // individual sign-in; nil keeps the shared password only
 }
 
 // Scheduler is what the settings page needs from the scan scheduler.
@@ -47,11 +49,16 @@ type Server struct {
 	secret []byte
 	log    *slog.Logger
 	mux    *http.ServeMux
+	sso    *ssoState // nil unless cfg.SSO is set
 }
 
 // New builds the HTTP handler.
 func New(ctx context.Context, st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
-	if cfg.Password == "" && cfg.PasswordHash == "" && !cfg.Open {
+	if cfg.Open && cfg.SSO != nil {
+		return nil, errors.New("REPLICANT_AUTH=open cannot be combined with REPLICANT_SSO")
+	}
+	enforced := cfg.SSO != nil && cfg.SSO.Mode == SSOEnforced
+	if cfg.Password == "" && cfg.PasswordHash == "" && !cfg.Open && !enforced {
 		return nil, errors.New("REPLICANT_PASSWORD or REPLICANT_PASSWORD_HASH must be set (or REPLICANT_AUTH=open on a loopback address)")
 	}
 	if cfg.MaxUploadSize == 0 {
@@ -60,16 +67,34 @@ func New(ctx context.Context, st *store.Store, cfg Config, log *slog.Logger) (*S
 	if log == nil {
 		log = slog.Default()
 	}
+	if err := prepareSessions(ctx, st, cfg.SSO != nil, enforced); err != nil {
+		return nil, fmt.Errorf("sessions: %w", err)
+	}
 	secret, err := loadSessionSecret(ctx, st, cfg.SessionSecret)
 	if err != nil {
 		return nil, fmt.Errorf("session secret: %w", err)
 	}
+	epoch, err := st.GetSetting(ctx, legacyEpochSetting)
+	if err != nil {
+		return nil, fmt.Errorf("session epoch: %w", err)
+	}
+	secret = withEpoch(secret, epoch)
 	s := &Server{cfg: cfg, store: st, secret: secret, log: log, mux: http.NewServeMux()}
+	if cfg.SSO != nil {
+		if s.sso, err = newSSOState(cfg.SSO); err != nil {
+			return nil, err
+		}
+	}
 	s.routes()
 	return s, nil
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.sso != nil && !s.sso.guard(w, r) {
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
 
 func (s *Server) routes() {
 	m := s.mux
@@ -89,6 +114,9 @@ func (s *Server) routes() {
 	s.pageRoutes()
 	s.historyRoutes()
 	s.activityRoutes()
+	if s.sso != nil {
+		s.ssoRoutes()
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -114,11 +142,9 @@ func (s *Server) handleLoginForm(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	next := r.URL.Query().Get("next")
-	if !strings.HasPrefix(next, "/") {
-		next = "/"
-	}
-	s.render(w, r, "login", map[string]any{"Title": "Log in", "Next": next, "Failed": r.URL.Query().Get("failed") != ""})
+	data := map[string]any{"Title": "Log in", "Next": safeNext(r.URL.Query().Get("next")), "Failed": r.URL.Query().Get("failed") != ""}
+	s.ssoLoginData(data, r)
+	s.render(w, r, "login", data)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -126,19 +152,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad form")
 		return
 	}
-	next := r.FormValue("next")
-	if !strings.HasPrefix(next, "/") {
-		next = "/"
+	next := safeNext(r.FormValue("next"))
+	if s.cfg.SSO != nil && s.cfg.SSO.Mode == SSOEnforced {
+		s.audit(r, Identity{}, store.AuditEvent{Action: "password.login", Outcome: store.OutcomeDenied, Detail: "password_login_disabled"})
+		writeError(w, http.StatusForbidden, "password login is turned off; sign in with Google")
+		return
 	}
 	if !s.checkPassword(r.FormValue("password")) {
+		s.audit(r, Identity{}, store.AuditEvent{Action: "password.login", Outcome: store.OutcomeDenied, Detail: "bad_credentials"})
 		time.Sleep(300 * time.Millisecond) // blunt brute-force damper
 		if strings.Contains(r.Header.Get("Accept"), "application/json") {
 			writeError(w, http.StatusUnauthorized, "wrong password")
 			return
 		}
-		http.Redirect(w, r, "/login?failed=1&next="+next, http.StatusSeeOther)
+		http.Redirect(w, r, "/login?failed=1&next="+url.QueryEscape(next), http.StatusSeeOther)
 		return
 	}
+	s.audit(r, Identity{Auth: "session"}, store.AuditEvent{Action: "password.login", Outcome: store.OutcomeSuccess})
 	s.setSession(w, r)
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -148,6 +178,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if err := s.endSession(w, r); err != nil {
+		s.fail(w, r, err, "log out")
+		return
+	}
 	clearSession(w)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
@@ -220,6 +254,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "ingest failed: "+err.Error())
 		return
 	}
+	auditTarget(r, "scan", res.ScanID)
 	s.log.Info("ingested scan", "scan_id", res.ScanID, "drive", res.DriveName, "entries", res.Entries,
 		"clips", res.Clips, "added", res.Added, "removed", res.Removed, "changed", res.Changed,
 		"bytes", size, "took", time.Since(start).Round(time.Millisecond), "by", id.TokenName)

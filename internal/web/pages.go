@@ -55,8 +55,8 @@ func (s *Server) pageRoutes() {
 	m.Handle("POST /settings/jobs/{id}/delete", auth(s.handleJobDelete))
 	m.Handle("POST /settings/address", auth(s.handleSettingsAddress))
 	m.Handle("GET /settings/api-keys", auth(s.handleAPIKeys))
-	m.Handle("POST /settings/tokens", auth(s.handleTokenCreate))
-	m.Handle("POST /settings/tokens/{id}/revoke", auth(s.handleTokenRevoke))
+	m.Handle("POST /settings/tokens", auth(s.noMachines(s.handleTokenCreate)))
+	m.Handle("POST /settings/tokens/{id}/revoke", auth(s.noMachines(s.handleTokenRevoke)))
 	m.Handle("POST /settings/upload", auth(s.handleUpload))
 }
 
@@ -593,11 +593,17 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "key"
 	}
-	plain, _, err := s.store.CreateToken(r.Context(), name)
+	id, _ := IdentityFrom(r.Context())
+	by := id.UserID
+	if id.Auth == "emergency" {
+		by = "emergency"
+	}
+	plain, tokenID, err := s.store.CreateTokenBy(r.Context(), name, by)
 	if err != nil {
 		s.fail(w, r, err, "create token")
 		return
 	}
+	auditTarget(r, "token", tokenID)
 	toks, _ := s.store.ListTokens(r.Context())
 	addr, src := s.publicURL(r.Context(), r)
 	conn, err := client.ConnectionString(addr, plain)
@@ -653,6 +659,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err, "ingest")
 		return
 	}
+	auditTarget(r, "scan", res.ScanID)
 	s.log.Info("ingested scan via web", "scan_id", res.ScanID, "drive", res.DriveName, "entries", res.Entries)
 	http.Redirect(w, r, fmt.Sprintf("/browse/%d", res.DriveID), http.StatusSeeOther)
 }

@@ -19,6 +19,7 @@ type Token struct {
 	Name       string     `json:"name"`
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedBy  string     `json:"-"` // owner ID, "emergency", "host", or "" if unknown
 }
 
 func hashToken(plain string) string {
@@ -29,14 +30,19 @@ func hashToken(plain string) string {
 // CreateToken mints a new API token and stores only its hash. The plain
 // token is returned once and cannot be recovered later.
 func (s *Store) CreateToken(ctx context.Context, name string) (plain string, id int64, err error) {
+	return s.CreateTokenBy(ctx, name, "")
+}
+
+// CreateTokenBy is CreateToken with a record of who asked for it.
+func (s *Store) CreateTokenBy(ctx context.Context, name, by string) (plain string, id int64, err error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", 0, err
 	}
 	plain = TokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
 	res, err := s.DB.ExecContext(ctx,
-		`INSERT INTO api_tokens(name, token_hash, created_at) VALUES (?, ?, ?)`,
-		name, hashToken(plain), time.Now().UTC().Format(time.RFC3339))
+		`INSERT INTO api_tokens(name, token_hash, created_at, created_by) VALUES (?, ?, ?, ?)`,
+		name, hashToken(plain), time.Now().UTC().Format(time.RFC3339), by)
 	if err != nil {
 		return "", 0, err
 	}
@@ -64,7 +70,7 @@ func (s *Store) VerifyToken(ctx context.Context, plain string) (tok Token, ok bo
 
 // ListTokens returns all tokens, newest first.
 func (s *Store) ListTokens(ctx context.Context) ([]Token, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id, name, created_at, last_used_at FROM api_tokens ORDER BY id DESC`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id, name, created_at, last_used_at, created_by FROM api_tokens ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +80,7 @@ func (s *Store) ListTokens(ctx context.Context) ([]Token, error) {
 		var t Token
 		var created string
 		var used sql.NullString
-		if err := rows.Scan(&t.ID, &t.Name, &created, &used); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &created, &used, &t.CreatedBy); err != nil {
 			return nil, err
 		}
 		t.CreatedAt, _ = time.Parse(time.RFC3339, created)

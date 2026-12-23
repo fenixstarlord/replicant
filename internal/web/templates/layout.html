@@ -27,6 +27,7 @@
       <form method="get" action="/search" class="hidden md:block">
         <input type="search" name="q" placeholder="Find a clip or file…" class="input input-bordered input-sm w-64" aria-label="Search">
       </form>
+      {{if .Identity.UserID}}<a href="/settings/owners" class="btn btn-ghost btn-sm" title="Signed in as {{.Identity.UserName}}">{{.Identity.UserName}}</a>{{else if eq .Identity.Auth "emergency"}}<a href="/settings/owners" class="badge badge-warning">Emergency access</a>{{end}}
       {{if and .Identity.Auth (not .Open)}}<form method="post" action="/logout"><button class="btn btn-ghost btn-sm">Log out</button></form>{{end}}
     </div>
   </nav>
@@ -36,7 +37,7 @@
 </main>
 <footer class="statusbar fixed bottom-0 inset-x-0 bg-base-100 border-t border-base-300 text-sm">
   <div class="max-w-screen-2xl mx-auto px-4 py-1.5 flex items-center gap-3 min-h-9">
-    <a href="/history" id="statusbar" class="flex-1 min-w-0 truncate link-hover" hx-get="/history/bar" hx-trigger="load, every 3s" hx-swap="innerHTML" title="Scan history"><span class="muted">…</span></a>
+    {{if .Identity.Auth}}<a href="/history" id="statusbar" class="flex-1 min-w-0 truncate link-hover" hx-get="/history/bar" hx-trigger="load, every 3s" hx-swap="innerHTML" title="Scan history"><span class="muted">…</span></a>{{else}}<span class="flex-1"></span>{{end}}
     <span class="muted text-xs whitespace-nowrap">Replicant {{.Version}}</span>
   </div>
 </footer>

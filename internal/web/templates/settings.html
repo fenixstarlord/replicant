@@ -100,7 +100,7 @@
   <p class="muted">Create either with the + button on the Drives page and drag drives in, or type a name in a drive's inspector. A drive can be in one group and belong to one client.</p>
 </div></div>
 
-<p class="muted text-sm mt-6">API keys for the <code class="mono">replicant</code> CLI are managed on the <a href="/settings/api-keys" class="link">API keys</a> page.</p>
+<p class="muted text-sm mt-6">API keys for the <code class="mono">replicant</code> CLI are managed on the <a href="/settings/api-keys" class="link">API keys</a> page.{{if .SSO}} Who can sign in, and what they did, is on the <a href="/settings/owners" class="link">Owners</a> page.{{end}}</p>
 
 <dialog id="job-editor" class="modal modal-side">
   <form method="post" class="modal-box flex flex-col gap-3" id="job-editor-form">

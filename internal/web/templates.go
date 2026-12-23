@@ -126,6 +126,19 @@ var funcs = template.FuncMap{
 		}
 		return strconv.Itoa(min) + " min"
 	},
+	"limit": func(d time.Duration) string {
+		if d >= 48*time.Hour && d%(24*time.Hour) == 0 {
+			return fmt.Sprintf("%d days", d/(24*time.Hour))
+		}
+		s := d.String()
+		if d%time.Minute == 0 {
+			s = strings.TrimSuffix(s, "0s")
+		}
+		if d%time.Hour == 0 {
+			s = strings.TrimSuffix(s, "0m")
+		}
+		return s
+	},
 	"used": func(capacity, free int64) int64 { return capacity - free },
 	"pct": func(part, total int64) int {
 		if total <= 0 {
@@ -281,6 +294,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 	id, _ := IdentityFrom(r.Context())
 	data["Identity"] = id
 	data["Open"] = s.cfg.Open
+	data["SSO"] = s.cfg.SSO != nil
 	data["Version"] = s.cfg.Version
 	data["Path"] = r.URL.Path
 	data["Query"] = r.URL.Query()

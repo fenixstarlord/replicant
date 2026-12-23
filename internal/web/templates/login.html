@@ -3,12 +3,20 @@
   <div class="card-body">
     <h1 class="card-title">Replicant</h1>
     <p class="muted">Catalog of offline drives</p>
+    {{if .Notice}}<div role="alert" class="alert alert-warning text-sm">{{.Notice}}</div>{{end}}
     {{if .Failed}}<div role="alert" class="alert alert-error text-sm">Wrong password.</div>{{end}}
+    {{if .SSO}}
+    <a href="{{.GoogleURL}}" class="btn btn-primary mt-2">Sign in with Google</a>
+    {{end}}
+    {{if not .Enforced}}
+    {{if .SSO}}<p class="muted text-sm mt-3">Or use the shared password while the studio moves to Google sign-in.</p>{{end}}
     <form method="post" action="/login" class="flex flex-col gap-3 mt-2">
       <input type="hidden" name="next" value="{{.Next}}">
-      <label class="form-control"><span class="label-text mb-1">Password</span><input type="password" name="password" class="input input-bordered" autofocus autocomplete="current-password"></label>
-      <button class="btn btn-primary">Log in</button>
+      <label class="form-control"><span class="label-text mb-1">Password</span><input type="password" name="password" class="input input-bordered" {{if not .SSO}}autofocus{{end}} autocomplete="current-password"></label>
+      <button class="btn {{if .SSO}}btn-sm{{else}}btn-primary{{end}}">Log in</button>
     </form>
+    {{end}}
+    {{if .SSO}}<p class="text-xs mt-4"><a href="/login/emergency" class="link link-hover muted">Emergency access</a></p>{{end}}
   </div>
 </div>
 {{end}}
