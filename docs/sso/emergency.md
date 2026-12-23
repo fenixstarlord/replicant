@@ -20,6 +20,41 @@ docker exec -it replicant replicant-server emergency init
 `emergency.json` is not in the database backups, on purpose. After restoring only a database, run
 `emergency init` again. Repeat the test every six months and when an administrator changes.
 
+## Alerts in Home Assistant
+
+Create an automation with a long random webhook ID (`openssl rand -hex 32`). The ID works like a
+password, so keep it out of this repository.
+
+```yaml
+alias: Replicant emergency login
+mode: queued            # the default drops alerts that arrive together
+triggers:
+  - trigger: webhook
+    webhook_id: "<random id>"
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.<your group>     # reaches both administrators
+    data:
+      title: "Replicant: emergency login {{ trigger.json.outcome }}"
+      message: "{{ trigger.json.text }}"
+```
+
+Put the address in `replicant-secrets/alert_webhook_url`, on one line:
+
+```
+http://<home-assistant-lan-ip>:8123/api/webhook/<random id>
+```
+
+- Use the LAN address. `local_only` may refuse NetBird addresses (`100.x`).
+- The Replicant container must be able to reach that address and port.
+- `outcome` is `success`, `denied`, `throttled` or `failed`. Any `success` nobody announced is an
+  incident.
+- **Test with a real emergency login, from start to phone.** Home Assistant answers 200 even for an
+  unknown webhook ID, so Replicant cannot notice a wrong address.
+- If Home Assistant is down, or runs on the same server and that is down, no alert arrives. The
+  audit log still has the event.
+
 ## Use
 
 `https://replicant.studio.example/login/emergency` → password and code. Then use the Owners page to

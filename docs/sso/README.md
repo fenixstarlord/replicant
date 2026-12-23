@@ -24,7 +24,7 @@ Design: [ADR-005](../decisions/ADR-005-individual-sign-in.md).
 | `REPLICANT_SESSION_MAX` | `168h` | Sign-out after this long in any case; at most 720h |
 | `REPLICANT_SSO_MAX_OWNERS` | `3` | Active owners plus open invitations |
 | `REPLICANT_EMERGENCY_FILE` | `$REPLICANT_DATA_DIR/emergency.json` | Emergency credentials, written by `emergency init` |
-| `REPLICANT_ALERT_WEBHOOK_FILE` | | File holding a webhook URL that is told about emergency logins (Slack-compatible JSON) |
+| `REPLICANT_ALERT_WEBHOOK_FILE` | | File holding a webhook URL that is told about emergency logins (JSON; [Home Assistant](emergency.md#alerts-in-home-assistant) or Slack-compatible) |
 
 The callback is always `REPLICANT_SSO_URL` + `/auth/google/callback`.
 
