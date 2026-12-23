@@ -1,8 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -136,7 +139,7 @@ func TestDisableEnableRelink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := s.CreateSession(ctx, SessionUser, id, time.Hour, now)
+	tok, err := s.CreateSession(ctx, iss, "old", time.Hour, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +152,7 @@ func TestDisableEnableRelink(t *testing.T) {
 	if _, _, err := s.SignIn(ctx, iss, "old", "a@studio.example", now); !errors.Is(err, ErrUserDisabled) {
 		t.Errorf("disabled sign-in: %v", err)
 	}
-	if _, err := s.CreateSession(ctx, SessionUser, id, time.Hour, now); !errors.Is(err, ErrUserDisabled) {
+	if _, err := s.CreateSession(ctx, iss, "old", time.Hour, now); !errors.Is(err, ErrUserDisabled) {
 		t.Errorf("session for a disabled owner: %v", err)
 	}
 	// Inviting the address again does not revive the disabled account.
@@ -174,6 +177,13 @@ func TestDisableEnableRelink(t *testing.T) {
 	if err != nil || got != id {
 		t.Fatalf("relink: %s %v", got, err)
 	}
+	// Also when the old account was between sign-in and session at that moment.
+	if _, err := s.CreateSession(ctx, iss, "old", time.Hour, now); !errors.Is(err, ErrUserDisabled) {
+		t.Errorf("session for a replaced identity: %v", err)
+	}
+	if _, err := s.CreateSession(ctx, iss, "new", time.Hour, now); err != nil {
+		t.Errorf("session after relink: %v", err)
+	}
 	if _, _, err := s.SignIn(ctx, iss, "old", "a@studio.example", now); !errors.Is(err, ErrNotInvited) {
 		t.Errorf("old binding after relink: %v", err)
 	}
@@ -186,7 +196,7 @@ func TestSessionLimits(t *testing.T) {
 	ctx, now := context.Background(), time.Now().Truncate(time.Second)
 	s := fileStore(t)
 	idle := 10 * time.Minute
-	tok, err := s.CreateSession(ctx, SessionEmergency, "", time.Hour, now)
+	tok, err := s.CreateEmergencySession(ctx, time.Hour, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,16 +218,28 @@ func TestSessionLimits(t *testing.T) {
 	}
 }
 
-// Session rows must not travel with backups.
-func TestBackupHasNoSessions(t *testing.T) {
+// Nothing that could log someone in may travel with backups, not even as
+// leftover bytes in the file.
+func TestBackupHasNoLoginSecrets(t *testing.T) {
 	ctx := context.Background()
 	s := fileStore(t)
-	if _, err := s.CreateSession(ctx, SessionEmergency, "", time.Hour, time.Now()); err != nil {
+	tok, err := s.CreateEmergencySession(ctx, time.Hour, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(s.SetSetting(ctx, "session_secret", "cookie-signing-key"), s.SetSetting(ctx, "public_url", "kept")); err != nil {
 		t.Fatal(err)
 	}
 	p := filepath.Join(t.TempDir(), "b.db")
 	if err := s.Backup(ctx, p); err != nil {
 		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("cookie-signing-key")) || bytes.Contains(raw, []byte(hashToken(tok))) {
+		t.Error("login secret in the backup file")
 	}
 	b, err := Open(p)
 	if err != nil {
@@ -227,5 +249,14 @@ func TestBackupHasNoSessions(t *testing.T) {
 	var n int
 	if err := b.DB.QueryRow(`SELECT count(*) FROM web_sessions`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("sessions in backup = %d, %v", n, err)
+	}
+	if v, err := b.GetSetting(ctx, "public_url"); v != "kept" {
+		t.Errorf("other settings lost: %q %v", v, err)
+	}
+	if err := s.Backup(ctx, p); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("backup over an existing file: %v", err)
+	}
+	if left, _ := filepath.Glob(p + ".tmp*"); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }

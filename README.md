@@ -130,6 +130,7 @@ Environment variables:
 | `REPLICANT_LISTEN` | `:8080` | listen address |
 | `REPLICANT_SESSION_SECRET` | auto | cookie signing key; generated and persisted if unset |
 | `REPLICANT_PUBLIC_URL` | auto | address baked into API keys, e.g. `http://100.64.0.5:8080`; see Remote access |
+| `REPLICANT_SSO` | `off` | `optional` or `enforced` turns on individual Google Workspace sign-in; see below |
 | `REPLICANT_AUTH` | | `open` turns authentication off; only allowed with a loopback `REPLICANT_LISTEN` (used by the standalone app) |
 
 Commands:
@@ -143,6 +144,14 @@ replicant-server backup <path|dir>    consistent copy of the database (VACUUM IN
 ```
 
 API (bearer token): `POST /api/scans` (bundle body), `GET /api/drives`, `GET /api/me`.
+
+### Google Workspace sign-in
+
+By default the web UI has one shared password. With `REPLICANT_SSO` the studio's owners sign in with
+their own Google Workspace accounts instead: by invitation only, with equal access, individual
+sessions that can be ended at once, an audit log, and one separate emergency account. API keys, the
+CLI and the menu bar app work the same in every mode. Setup, cutover, offboarding and recovery are in
+[docs/sso/](docs/sso/README.md); an example deployment is `deploy/docker-compose.sso.yml`.
 
 ### Remote access
 
@@ -222,6 +231,8 @@ internal/extract   extractor framework + ffprobe, ale, bwf, sony, braw, red, arr
 internal/meta      normalized metadata model and merge
 internal/bundle    .replicant bundle format (zip of manifest + jsonl)
 internal/store     SQLite schema, migrations, ingest, queries, export
+internal/oidcauth  OpenID Connect sign-in, independent of Replicant
+internal/emergency credentials of the local emergency account
 internal/web       HTTP API, auth, templates, static assets
 docs/              design spec and decision records
 testdata/          golden tool output, sidecars, carved BWF headers

@@ -61,8 +61,8 @@ type ssoState struct {
 
 	emergencyMu sync.Mutex // one emergency attempt at a time
 
-	deniedMu sync.Mutex
-	denied   time.Time // last refused API key written to the audit log
+	noiseMu sync.Mutex
+	noise   map[string]time.Time // anonymous refusals last stored in the audit log
 }
 
 func newSSOState(cfg *SSOConfig) (*ssoState, error) {
@@ -87,7 +87,7 @@ func newSSOState(cfg *SSOConfig) (*ssoState, error) {
 	if err := csrf.AddTrustedOrigin(cfg.Origin); err != nil {
 		return nil, err
 	}
-	return &ssoState{cfg: cfg, csrf: csrf, secure: u.Scheme == "https", alerts: newAlerter(cfg.AlertURL),
+	return &ssoState{cfg: cfg, csrf: csrf, secure: u.Scheme == "https", alerts: newAlerter(cfg.AlertURL), noise: map[string]time.Time{},
 		txns: oidcauth.NewTransactions(10*time.Minute, 1000, cfg.Now)}, nil
 }
 
@@ -170,24 +170,23 @@ func (s *Server) noMachines(next http.HandlerFunc) http.HandlerFunc {
 
 const (
 	legacyEpochSetting = "session_epoch"
-	legacyRevoked      = "session_epoch_enforced"
+	legacyRevoked      = "session_epoch_mode" // SSO mode the epoch was made for
 )
 
-// prepareSessions handles mode changes at startup. Entering enforcement
-// retires every shared-password cookie for good, also after a rollback;
-// turning SSO off ends every individual session.
-func prepareSessions(ctx context.Context, st *store.Store, sso, enforced bool) error {
-	if !sso {
+// prepareSessions handles mode changes at startup. Turning SSO on or
+// changing its mode retires every shared-password cookie for good, also after
+// a rollback: on entering enforcement because they must stop working, and on
+// entering optional because older backups contain the key that signs them.
+// Turning SSO off ends every individual session.
+func prepareSessions(ctx context.Context, st *store.Store, cfg *SSOConfig) error {
+	if cfg == nil {
 		_, err := st.RevokeAllSessions(ctx, time.Now())
 		return errors.Join(err, st.SetSetting(ctx, legacyRevoked, ""))
 	}
 	if err := st.PruneSessions(ctx, time.Now()); err != nil {
 		return err
 	}
-	if !enforced {
-		return st.SetSetting(ctx, legacyRevoked, "")
-	}
-	if done, err := st.GetSetting(ctx, legacyRevoked); err != nil || done != "" {
+	if mode, err := st.GetSetting(ctx, legacyRevoked); err != nil || mode == string(cfg.Mode) {
 		return err
 	}
 	raw := make([]byte, 16)
@@ -198,7 +197,7 @@ func prepareSessions(ctx context.Context, st *store.Store, sso, enforced bool) e
 	if err := errors.Join(st.SetSetting(ctx, legacyEpochSetting, hex.EncodeToString(raw)), st.SetSetting(ctx, secretSetting, "")); err != nil {
 		return err
 	}
-	return st.SetSetting(ctx, legacyRevoked, "1")
+	return st.SetSetting(ctx, legacyRevoked, string(cfg.Mode))
 }
 
 // withEpoch derives the cookie signing key for the current epoch. Without
@@ -241,7 +240,7 @@ func (s *Server) sessionIdentity(r *http.Request) (Identity, error) {
 // differently, and reports whether it did.
 func (s *Server) refuse(w http.ResponseWriter, r *http.Request, err error) bool {
 	if r.Header.Get("Authorization") != "" {
-		s.auditDeniedKey(r)
+		s.audit(r, Identity{}, store.AuditEvent{Action: "api_key.use", Outcome: store.OutcomeDenied, Detail: "invalid_key"})
 		return false
 	}
 	if !errors.Is(err, errUnauthenticated) {
@@ -259,15 +258,16 @@ func (s *Server) refuse(w http.ResponseWriter, r *http.Request, err error) bool 
 	return false
 }
 
-// startSession replaces whatever session the browser had with a new one.
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request, kind, userID string, ttl time.Duration) error {
+// startSession replaces whatever session the browser had with the one create
+// makes.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, ttl time.Duration, create func(now time.Time) (string, error)) error {
 	now := s.cfg.SSO.Now()
 	if c, err := r.Cookie(s.sso.sessionCookie()); err == nil {
 		if err := s.store.RevokeSession(r.Context(), c.Value, now); err != nil {
 			return err
 		}
 	}
-	tok, err := s.store.CreateSession(r.Context(), kind, userID, ttl, now)
+	tok, err := create(now)
 	if err != nil {
 		return err
 	}
@@ -391,7 +391,10 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?reason=failed", http.StatusSeeOther)
 		return
 	}
-	if err := s.startSession(w, r, store.SessionUser, userID, s.cfg.SSO.SessionMax); err != nil {
+	ttl := s.cfg.SSO.SessionMax
+	if err := s.startSession(w, r, ttl, func(now time.Time) (string, error) {
+		return s.store.CreateSession(r.Context(), claims.Issuer, claims.Subject, ttl, now)
+	}); err != nil {
 		s.log.Error("start session", "err", err)
 		done("failed", store.OutcomeFailed, "internal", userID)
 		return
@@ -486,7 +489,7 @@ func (s *Server) handleOwnerDisable(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err, "tokens")
 		return
 	}
-	msg := "Access disabled and all sessions ended."
+	msg := "Access disabled, all sessions ended, and any open invitations they sent withdrawn."
 	if len(keys) > 0 {
 		names := make([]string, len(keys))
 		for i, k := range keys {

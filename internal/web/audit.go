@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fenixstarlord/replicant/internal/oidcauth"
 	"github.com/fenixstarlord/replicant/internal/store"
 )
 
@@ -134,7 +135,8 @@ func (s *Server) serveAudited(w http.ResponseWriter, r *http.Request, id Identit
 }
 
 // audit records an event and mirrors it to the server log. It does nothing
-// with SSO off, where nobody is individually identified.
+// with SSO off, where nobody is individually identified. The server log gets
+// every event, the database only one of a run of repeated anonymous refusals.
 func (s *Server) audit(r *http.Request, id Identity, e store.AuditEvent) error {
 	if s.sso == nil {
 		return nil
@@ -152,8 +154,11 @@ func (s *Server) audit(r *http.Request, id Identity, e store.AuditEvent) error {
 	default:
 		e.ActorKind = store.ActorAnonymous
 	}
-	// The event outlives a client that hung up.
-	err := s.store.Audit(context.WithoutCancel(r.Context()), e)
+	var err error
+	if !s.repeatedNoise(e) {
+		// The event outlives a client that hung up.
+		err = s.store.Audit(context.WithoutCancel(r.Context()), e)
+	}
 	log := s.log.Info
 	if e.Outcome != store.OutcomeSuccess {
 		log = s.log.Warn
@@ -166,17 +171,29 @@ func (s *Server) audit(r *http.Request, id Identity, e store.AuditEvent) error {
 	return err
 }
 
-// auditDeniedKey records refused API keys, at most one a minute: a Mac with
-// a revoked key keeps retrying.
-func (s *Server) auditDeniedKey(r *http.Request) {
-	now := s.cfg.SSO.Now()
-	s.sso.deniedMu.Lock()
-	quiet := now.Sub(s.sso.denied) < time.Minute
-	if !quiet {
-		s.sso.denied = now
+// noiseWindow is how often the same anonymous refusal is stored.
+const noiseWindow = 10 * time.Minute
+
+// repeatedNoise reports whether an event is an anonymous refusal like one
+// stored a moment ago. Anyone who can reach the server can cause those, and
+// storing each would bury real events and fill the disk. Refused emergency
+// credentials are always stored, because the throttle counts them (and stops
+// them), and so are refusals of a real Google account.
+func (s *Server) repeatedNoise(e store.AuditEvent) bool {
+	if e.ActorKind != store.ActorAnonymous || e.Outcome == store.OutcomeSuccess ||
+		(e.Action == store.ActionEmergencyLogin && e.Outcome == store.OutcomeDenied) {
+		return false
 	}
-	s.sso.deniedMu.Unlock()
-	if !quiet {
-		s.audit(r, Identity{}, store.AuditEvent{Action: "api_key.use", Outcome: store.OutcomeDenied, Detail: "invalid_key"})
+	switch e.Detail {
+	case "not_invited", "disabled", string(oidcauth.ReasonWrongDomain), string(oidcauth.ReasonEmailUnverified):
+		return false
 	}
+	key := e.Action + " " + e.Outcome + " " + e.Detail // a small fixed set
+	s.sso.noiseMu.Lock()
+	defer s.sso.noiseMu.Unlock()
+	if last, ok := s.sso.noise[key]; ok && e.At.Sub(last) < noiseWindow {
+		return true
+	}
+	s.sso.noise[key] = e.At
+	return false
 }

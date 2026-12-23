@@ -18,6 +18,8 @@ Environment=REPLICANT_LISTEN=0.0.0.0:8080
 Environment=REPLICANT_DATA_DIR=/var/lib/replicant
 # Set the password in an env file not readable by others:
 #   echo 'REPLICANT_PASSWORD=change-me' | sudo tee /etc/replicant.env && sudo chmod 600 /etc/replicant.env
+# Google Workspace sign-in (docs/sso/) uses the same file for REPLICANT_SSO_*;
+# keep the client secret in its own file, readable by the replicant user only.
 EnvironmentFile=/etc/replicant.env
 NoNewPrivileges=true
 ProtectSystem=strict

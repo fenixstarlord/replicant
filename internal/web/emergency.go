@@ -46,35 +46,50 @@ func (s *Server) handleEmergencyLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	outcome, detail := s.tryEmergency(r)
-	var who Identity // a refused attempt is anonymous
-	if outcome == store.OutcomeSuccess {
-		who.Auth = "emergency"
-	}
-	auditErr := s.audit(r, who, store.AuditEvent{Action: store.ActionEmergencyLogin, Outcome: outcome, Detail: detail})
-	s.sso.alerts.emergency(s.log, outcome, s.cfg.SSO.Now())
-	s.sso.emergencyMu.Unlock() // taken by tryEmergency; the next attempt must see this one's audit row
-
+	outcome, err := s.emergencyAttempt(r)
 	switch {
+	case err != nil || outcome == store.OutcomeFailed:
+		// Says nothing about the credentials: an attempt that could not be
+		// recorded, and so not counted, must not reveal whether it was right.
+		w.Header().Set("Retry-After", "30")
+		s.renderEmergency(w, r, http.StatusServiceUnavailable, "Replicant is busy, so the login could not be checked. Try again in half a minute with a new code.")
+		return
 	case outcome == store.OutcomeThrottled:
 		w.Header().Set("Retry-After", strconv.Itoa(int(emergencyWindow.Seconds())))
 		s.renderEmergency(w, r, http.StatusTooManyRequests, "Too many attempts. Wait 15 minutes, or unlock on the server.")
 		return
-	case outcome != store.OutcomeSuccess || auditErr != nil:
+	case outcome != store.OutcomeSuccess:
 		s.renderEmergency(w, r, http.StatusUnauthorized, "Emergency login failed.")
 		return
 	}
-	if err := s.startSession(w, r, store.SessionEmergency, "", min(emergencyMax, s.cfg.SSO.SessionMax)); err != nil {
+	ttl := min(emergencyMax, s.cfg.SSO.SessionMax)
+	if err := s.startSession(w, r, ttl, func(now time.Time) (string, error) {
+		return s.store.CreateEmergencySession(r.Context(), ttl, now)
+	}); err != nil {
 		s.fail(w, r, err, "start session")
 		return
 	}
 	http.Redirect(w, r, "/settings/owners", http.StatusSeeOther)
 }
 
-// tryEmergency checks one attempt. It returns holding emergencyMu, so
-// parallel guesses are counted one by one and cannot use a code twice.
-func (s *Server) tryEmergency(r *http.Request) (outcome, detail string) {
+// emergencyAttempt checks, records and reports one attempt, one at a time:
+// parallel guesses must each see the audit row of the one before, and cannot
+// use a code twice. The error means the attempt could not be recorded.
+func (s *Server) emergencyAttempt(r *http.Request) (outcome string, err error) {
 	s.sso.emergencyMu.Lock()
+	defer s.sso.emergencyMu.Unlock()
+	outcome, detail := s.tryEmergency(r)
+	var who Identity // a refused attempt is anonymous
+	if outcome == store.OutcomeSuccess {
+		who.Auth = "emergency"
+	}
+	err = s.audit(r, who, store.AuditEvent{Action: store.ActionEmergencyLogin, Outcome: outcome, Detail: detail})
+	s.sso.alerts.emergency(s.log, outcome, s.cfg.SSO.Now())
+	return outcome, err
+}
+
+// tryEmergency checks the credentials. The caller holds emergencyMu.
+func (s *Server) tryEmergency(r *http.Request) (outcome, detail string) {
 	ctx, now := r.Context(), s.cfg.SSO.Now()
 	n, err := s.store.EmergencyFailures(ctx, now.Add(-emergencyWindow))
 	if err != nil {
@@ -101,7 +116,10 @@ func (s *Server) tryEmergency(r *http.Request) (outcome, detail string) {
 	if !ok {
 		return store.OutcomeDenied, "bad_credentials"
 	}
-	if err := errors.Join(s.store.SetSetting(ctx, totpStepSetting, strconv.FormatInt(step, 10)), s.store.ResetEmergencyFailures(ctx)); err != nil {
+	if err = s.store.SetSetting(ctx, totpStepSetting, strconv.FormatInt(step, 10)); err == nil {
+		err = s.store.ResetEmergencyFailures(ctx)
+	}
+	if err != nil {
 		s.log.Error("emergency login", "err", err)
 		return store.OutcomeFailed, "internal"
 	}

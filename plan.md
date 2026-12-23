@@ -14,7 +14,7 @@ Working name: **Replicant** (rename freely). A self-hosted catalog of offline dr
 ## Non-goals (v1)
 
 - Thumbnails or any frame decoding. Too slow on large raw media; metadata only.
-- Multi-user accounts or permissions. One shared password.
+- Roles or permission levels, public registration, guests. (Individual accounts were a v1 non-goal; since 2026-12-23 the studio's owners sign in individually, see ADR-005.)
 - A desktop GUI. The indexer is a CLI. A menu-bar wrapper can come later.
 - Windows/Linux indexer builds.
 - Playing, transcoding, moving, renaming, or deleting media.
@@ -66,7 +66,7 @@ Dockerfile, docker-compose.yml
 | DB | SQLite via `modernc.org/sqlite` (pure Go, no cgo) | Plenty for this scale, single file, trivial backups |
 | Search | SQLite FTS5 with `trigram` tokenizer | Substring and fuzzy-ish matching on names, paths, and key metadata |
 | Web UI | Go `html/template` + htmx, embedded with `embed` | No JS build step, single binary |
-| Auth | Single password (env var) → session cookie; API tokens for the CLI | Matches the one-password requirement |
+| Auth | Invitation-only Google Workspace sign-in (OIDC) → server-side sessions, plus one local emergency account; API tokens for the CLI. Shared password while `REPLICANT_SSO` is `off` or `optional` | Individual attribution and offboarding for three equal owners (ADR-005) |
 
 **Verify in Phase 1:** `modernc.org/sqlite` supports FTS5 with the trigram tokenizer. If not, switch to `mattn/go-sqlite3` with the `sqlite_fts5` build tag (requires cgo in the Docker build).
 
@@ -182,7 +182,8 @@ Direct push uses the same bundle: the CLI builds it in a temp dir and streams it
 
 ### Config (env vars)
 
-- `REPLICANT_PASSWORD` (required) or `REPLICANT_PASSWORD_HASH` (bcrypt).
+- `REPLICANT_PASSWORD` (required unless SSO is enforced) or `REPLICANT_PASSWORD_HASH` (bcrypt).
+- `REPLICANT_SSO` and related settings: `docs/sso/README.md`.
 - `REPLICANT_DATA_DIR` (default `/data`).
 - `REPLICANT_LISTEN` (default `:8080`).
 - `REPLICANT_SESSION_SECRET` (auto-generated and persisted in the data dir if unset).
@@ -228,21 +229,24 @@ clip_raw(clip_id, source, raw_json)     -- verbatim output per extractor
 clips_fts      -- FTS5 (trigram): clip name, reel, scene, take, camera, lens, look, path
 entries_fts    -- FTS5 (trigram): file name, path
 
-api_tokens(id, name, token_hash, created_at, last_used_at)
+api_tokens(id, name, token_hash, created_at, last_used_at, created_by)
+
+-- individual sign-in (migration 0008)
+users, user_identities(issuer, subject → user), invitations, web_sessions, audit_log
 ```
 
 `scans.is_latest` is maintained on ingest. Search, browse, and duplicates default to latest scans only, with a toggle to include history.
 
 ### Web UI pages
 
-1. **Login.**
+1. **Login:** Google sign-in, with emergency access on its own page; shared password when SSO is off.
 2. **Drives:** name, label, location, capacity, free space, clip/file counts, last scanned, scan count. Edit label/location/notes inline.
 3. **Search:** query box with live results (htmx, debounced) over clips and files. Filters: drive, kind, codec, camera model, resolution, fps, color gamma, ISO range, WB range, lens, focal length range, reel, scene/take, recorded date range, duration range, size range, timecode contains. Results show clip name, drive, path, codec, resolution, fps, duration, camera, reel, size. Sortable columns. "Include old scans" toggle.
 4. **Browse:** drive → folder tree with recursive sizes. Clip folders (`.RDC`, `.ari` sequences) show as a single clip row with an expand option.
 5. **Clip/file detail:** normalized metadata grouped (Clip / Format / Camera / Exposure / Lens / Audio), each field with its source shown on hover, raw output per extractor (collapsed), the drive's physical location, other copies (same fingerprint on other drives), and the history of this path across scans.
 6. **Scan history:** per-drive list of scans with added/removed/changed counts. Pick any two scans to see the diff.
 7. **Duplicates:** groups by fingerprint (name+size fallback) across drives, with copy count and wasted bytes.
-8. **Settings:** create/revoke API tokens, upload a bundle, backup.
+8. **Settings:** create/revoke API tokens, upload a bundle, backup. **Owners:** invite, disable, sign out, recent activity.
 9. **Export:** CSV of current search results or a whole drive. Also export **ALE** for a search result, so a set of clips can go straight into Avid/Resolve.
 
 Mobile-friendly layout, since "which drive is it on?" gets asked from a phone.
@@ -252,7 +256,7 @@ Mobile-friendly layout, since "which drive is it on?" gets asked from a phone.
 - Multi-stage Dockerfile; distroless or alpine final image with just the server binary. Build multi-arch (amd64 + arm64).
 - `docker-compose.yml`: one service, one volume at `/data`, port 8080, `restart: unless-stopped`.
 - Backups: `replicant-server backup <path>` using SQLite `VACUUM INTO`, also a Settings button.
-- Remote access: via **NetBird**. The server listens only on the host's NetBird interface or LAN. No public port, and the app doesn't terminate TLS. The README should document binding to the NetBird IP and point the CLI at the server's NetBird address or name, e.g. `replicant login http://replicant.netbird.cloud:8080`; confirm the actual name format in their setup.
+- Remote access: via **NetBird**. The server listens only on the host's NetBird interface or LAN. No public port, and the app doesn't terminate TLS. Google sign-in needs a private HTTPS name in front of it (a reverse proxy); it is an extra identity check, not a reason to expose the server. The README should document binding to the NetBird IP and point the CLI at the server's NetBird address or name, e.g. `replicant login http://replicant.netbird.cloud:8080`; confirm the actual name format in their setup.
 
 ## Testing
 

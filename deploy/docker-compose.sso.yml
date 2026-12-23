@@ -1,0 +1,42 @@
+# Replicant with Google Workspace sign-in. Start from REPLICANT_SSO: "off",
+# then follow docs/sso/migration.md. No secret belongs in this file.
+services:
+  replicant:
+    image: ghcr.io/fenixstarlord/replicant:latest   # pin a version tag in production
+    container_name: replicant
+    restart: unless-stopped
+    user: "568:568"                 # the apps user on your host; must be able to read the secrets below
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      # Bind to the private (NetBird or LAN) address, never a public one.
+      - "100.x.x.x:8080:8080"
+      # For emergency access through an SSH tunnel (docs/sso/emergency.md).
+      - "127.0.0.1:8080:8080"
+    environment:
+      TZ: America/Los_Angeles
+      # Address in API keys. Leave it as it is today: Macs keep using it.
+      REPLICANT_PUBLIC_URL: http://100.x.x.x:8080
+
+      REPLICANT_SSO: "off"          # off | optional | enforced
+      REPLICANT_SSO_URL: https://replicant.studio.example
+      REPLICANT_SSO_DOMAIN: studio.example
+      REPLICANT_GOOGLE_CLIENT_ID: change-me.apps.googleusercontent.com
+      REPLICANT_GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
+      REPLICANT_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook_url
+      # Optional; these are the defaults.
+      # REPLICANT_SESSION_IDLE: 12h
+      # REPLICANT_SESSION_MAX: 168h
+      # REPLICANT_SSO_MAX_OWNERS: "3"
+      # REPLICANT_EMERGENCY_FILE: /data/emergency.json
+    env_file:
+      # REPLICANT_PASSWORD=... Keep it until rollback is no longer needed;
+      # enforced mode ignores it.
+      - /path/to/replicant-secrets/replicant.env
+    volumes:
+      - /path/to/replicant-data:/data
+      - /path/to/replicant-secrets/google_client_secret:/run/secrets/google_client_secret:ro
+      - /path/to/replicant-secrets/alert_webhook_url:/run/secrets/alert_webhook_url:ro
+      - /path/to/dataset1:/media/dataset1:ro

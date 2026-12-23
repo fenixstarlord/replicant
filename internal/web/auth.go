@@ -198,10 +198,11 @@ func loginURL(r *http.Request) string {
 }
 
 // safeNext returns a local path to go to after login. Anything a browser
-// could read as another site becomes "/".
+// could read as another site becomes "/", and so does anything longer than a
+// real page address, since pending sign-ins keep it in memory.
 func safeNext(next string) string {
 	u, err := url.Parse(next)
-	if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") ||
+	if err != nil || len(next) > 2048 || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") ||
 		strings.ContainsAny(next, "\\\r\n\t") {
 		return "/"
 	}

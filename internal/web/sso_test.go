@@ -700,8 +700,14 @@ func TestSSOStagesAndRollback(t *testing.T) {
 
 	e.cfg.SSO = sso
 	e.restart()
+	// The key behind older cookies is in older backups, so they end here.
+	if shared.loggedIn() {
+		t.Error("optional: a cookie from before SSO still works")
+	}
+	login(shared)
+	e.restart()
 	if !shared.loggedIn() {
-		t.Error("optional: an existing shared session was dropped")
+		t.Error("optional: password login broken, or ended by a plain restart")
 	}
 	if rec := shared.get("/settings/owners"); rec.Code != 403 {
 		t.Errorf("optional: shared password on Owners = %d", rec.Code)
@@ -871,5 +877,161 @@ func TestEveryWriteRouteIsNamed(t *testing.T) {
 	}
 	if n < 20 {
 		t.Errorf("only %d routes found", n)
+	}
+}
+
+// lockDB holds the write lock, as a large ingest does.
+func (e *ssoEnv) lockDB() (unlock func()) {
+	e.t.Helper()
+	c, err := e.st.DB.Conn(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if _, err := c.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		e.t.Fatal(err)
+	}
+	return func() {
+		c.ExecContext(context.Background(), "ROLLBACK") //nolint:errcheck
+		c.Close()
+	}
+}
+
+func TestSSOWhileIngesting(t *testing.T) {
+	e := newSSOEnv(t, SSOEnforced)
+	b, _ := e.owner("ana")
+	e.now = e.now.Add(2 * time.Minute) // due for a touch
+	unlock := e.lockDB()
+	start := time.Now()
+	if rec := b.get("/drives"); rec.Code != 200 {
+		t.Errorf("page during an ingest = %d %s", rec.Code, rec.Body)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("page took %v", d)
+	}
+	// Shorten the wait for the lock on the one other connection.
+	e.st.DB.SetMaxOpenConns(2)
+	if _, err := e.st.DB.Exec("PRAGMA busy_timeout = 50"); err != nil {
+		t.Fatal(err)
+	}
+	// Right and wrong credentials look the same while nothing can be counted.
+	x := e.browser()
+	bad := x.emergency("wrong", "000000")
+	good := x.emergency(emergencyPassword, e.creds.Code(e.now))
+	if bad.Code != 503 || good.Code != 503 || bad.Body.String() != good.Body.String() || x.loggedIn() {
+		t.Errorf("emergency during an ingest: wrong = %d, right = %d", bad.Code, good.Code)
+	}
+	unlock()
+	if rec := x.emergency(emergencyPassword, e.creds.Code(e.now)); rec.Code != 303 {
+		t.Errorf("emergency afterwards = %d", rec.Code)
+	}
+	// Activity is recorded again.
+	b.get("/drives")
+	e.now = e.now.Add(59 * time.Minute)
+	if !b.loggedIn() {
+		t.Error("activity after the ingest was not recorded")
+	}
+}
+
+// A key must not turn a backup into a login, in any mode.
+func TestBackupCannotForgeSessions(t *testing.T) {
+	e := newSSOEnv(t, SSOOptional)
+	ctx := context.Background()
+	key, _, _ := e.st.CreateToken(ctx, "k")
+	forge := func(secret, epoch string) *browser {
+		b := e.browser()
+		b.cookies[sessionCookie] = (&Server{secret: withEpoch([]byte(secret), epoch)}).newSessionValue(time.Now())
+		return b
+	}
+	read := func(st *store.Store) (secret, epoch string) {
+		secret, _ = st.GetSetting(ctx, secretSetting)
+		epoch, _ = st.GetSetting(ctx, legacyEpochSetting)
+		return secret, epoch
+	}
+	if !forge(read(e.st)).loggedIn() {
+		t.Fatal("the forgery in this test does not work, so it proves nothing")
+	}
+	e.bearer("POST", "/settings/backup", key, nil)
+	names := e.s.listBackups()
+	if len(names) != 1 {
+		t.Fatalf("backups = %v", names)
+	}
+	p := filepath.Join(t.TempDir(), "b.db")
+	if err := os.WriteFile(p, e.bearer("GET", "/settings/backup/"+names[0], key, nil).Body.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	secret, epoch := read(b)
+	if secret != "" || forge(secret, epoch).loggedIn() {
+		t.Error("a backup is enough to log in")
+	}
+	// A backup from before SSO has the key of that time.
+	sso := e.cfg.SSO
+	e.cfg.SSO = nil
+	e.restart()
+	old := forge(read(e.st))
+	if !old.loggedIn() {
+		t.Fatal("off: forgery broken")
+	}
+	e.cfg.SSO = sso
+	e.restart()
+	if old.loggedIn() {
+		t.Error("the key from before SSO still signs cookies")
+	}
+}
+
+func TestDisabledOwnerLeavesNoInvitations(t *testing.T) {
+	e := newSSOEnv(t, SSOEnforced)
+	ana, _ := e.owner("ana")
+	mal, malID := e.owner("mal")
+	mal.do("POST", "/settings/owners/invite", url.Values{"email": {"alt@" + testDomain}})
+	ana.do("POST", "/settings/owners/"+malID+"/disable", nil)
+	if to := e.browser().signIn(account("alt")); to != "/login?reason=denied" {
+		t.Errorf("invited by a disabled owner: signed in to %q", to)
+	}
+}
+
+func TestAuditIgnoresRepeatedNoise(t *testing.T) {
+	e := newSSOEnv(t, SSOEnforced)
+	b := e.browser()
+	for range 20 {
+		b.do("POST", "/login", url.Values{"password": {"x"}})
+		b.get(CallbackPath + "?state=x&code=y")
+		e.bearer("GET", "/api/drives", "replicant_bad", nil)
+	}
+	count := func() map[string]int {
+		n := map[string]int{}
+		evs, err := e.st.ListAudit(context.Background(), 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range evs {
+			n[v.Action]++
+		}
+		return n
+	}
+	if n := count(); n["password.login"] != 1 || n["google.login"] != 1 || n["api_key.use"] != 1 {
+		t.Errorf("stored = %v", n)
+	}
+	// A real Google account that is refused is always worth a row.
+	for range 2 {
+		b.signIn(account("eve"))
+	}
+	if n := count(); n["google.login"] != 3 {
+		t.Errorf("refused accounts stored = %v", n)
+	}
+	e.now = e.now.Add(noiseWindow)
+	b.do("POST", "/login", url.Values{"password": {"x"}})
+	if n := count(); n["password.login"] != 2 {
+		t.Errorf("after the window = %v", n)
+	}
+}
+
+func TestSafeNextLength(t *testing.T) {
+	if got := safeNext("/search?q=" + strings.Repeat("a", 5000)); got != "/" {
+		t.Errorf("kept %d bytes", len(got))
 	}
 }

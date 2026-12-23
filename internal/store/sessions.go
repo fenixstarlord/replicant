@@ -26,20 +26,38 @@ type Session struct {
 // ErrNoSession covers every reason a session token is not accepted.
 var ErrNoSession = errors.New("no active session")
 
-// CreateSession starts a session and returns its token, which is stored only
-// as a hash. A disabled owner gets ErrUserDisabled.
-func (s *Store) CreateSession(ctx context.Context, kind, userID string, ttl time.Duration, now time.Time) (token string, err error) {
+func newSessionToken() string {
 	raw := make([]byte, 32)
 	rand.Read(raw) //nolint:errcheck // never fails since Go 1.24
-	token = base64.RawURLEncoding.EncodeToString(raw)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// CreateSession starts a session for the owner a provider identity is bound
+// to right now and returns its token, which is stored only as a hash. If the
+// owner was disabled or the identity replaced since SignIn, it fails with
+// ErrUserDisabled.
+func (s *Store) CreateSession(ctx context.Context, issuer, subject string, ttl time.Duration, now time.Time) (token string, err error) {
+	token = newSessionToken()
 	res, err := s.DB.ExecContext(ctx, `INSERT INTO web_sessions(token_hash, kind, user_id, created_at, last_seen_at, expires_at)
-		SELECT ?, ?, ?, ?, ?, ? WHERE ? = 'emergency' OR EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL)`,
-		hashToken(token), kind, nullStr(userID), ts(now), ts(now), ts(now.Add(ttl)), kind, userID)
+		SELECT ?, 'user', u.id, ?, ?, ? FROM user_identities i JOIN users u ON u.id = i.user_id
+		WHERE i.issuer = ? AND i.subject = ? AND u.disabled_at IS NULL`,
+		hashToken(token), ts(now), ts(now), ts(now.Add(ttl)), issuer, subject)
 	if err != nil {
 		return "", err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return "", ErrUserDisabled
+	}
+	return token, nil
+}
+
+// CreateEmergencySession starts a break-glass session.
+func (s *Store) CreateEmergencySession(ctx context.Context, ttl time.Duration, now time.Time) (token string, err error) {
+	token = newSessionToken()
+	_, err = s.DB.ExecContext(ctx, `INSERT INTO web_sessions(token_hash, kind, created_at, last_seen_at, expires_at) VALUES (?, 'emergency', ?, ?, ?)`,
+		hashToken(token), ts(now), ts(now), ts(now.Add(ttl)))
+	if err != nil {
+		return "", err
 	}
 	return token, nil
 }
@@ -71,11 +89,28 @@ func (s *Store) ResolveSession(ctx context.Context, token string, idle, emergenc
 		return Session{}, ErrNoSession
 	}
 	if touch && now.Sub(last) >= min(time.Minute, idle/4) {
-		if _, err := s.DB.ExecContext(ctx, `UPDATE web_sessions SET last_seen_at = ? WHERE id = ?`, ts(now), ss.ID); err != nil {
-			return Session{}, err
-		}
+		s.touchSession(ctx, ss.ID, now)
 	}
 	return ss, nil
+}
+
+// touchSession records activity if it can do so without waiting. A large
+// ingest holds the write lock for many seconds and must not stop people
+// reading. A lost touch can only end the session earlier, and the next
+// request tries again.
+func (s *Store) touchSession(ctx context.Context, id int64, now time.Time) {
+	c, err := s.DB.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	// A context deadline does not interrupt SQLite's wait for the lock.
+	if _, err := c.ExecContext(ctx, `PRAGMA busy_timeout = 0`); err != nil {
+		return
+	}
+	c.ExecContext(ctx, `UPDATE web_sessions SET last_seen_at = ? WHERE id = ?`, ts(now), id) //nolint:errcheck
+	// The connection goes back to the pool.
+	c.ExecContext(context.WithoutCancel(ctx), `PRAGMA busy_timeout = `+busyTimeout) //nolint:errcheck
 }
 
 // RevokeSession ends the session of one token, if it exists.

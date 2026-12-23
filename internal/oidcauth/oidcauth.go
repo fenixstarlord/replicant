@@ -237,7 +237,9 @@ func NewTransactions(ttl time.Duration, maxPending int, now func() time.Time) *T
 // Begin starts an attempt. The caller sets browser as a cookie and must
 // present it again to Take.
 func (s *Transactions) Begin(next string) (t Transaction, browser string) {
-	t = Transaction{State: random(), Nonce: random(), Verifier: oauth2.GenerateVerifier(), Next: next,
+	t = Transaction{State: random(), Nonce: random(), Verifier: oauth2.GenerateVerifier(),
+		Next: strings.Clone(next), // may be a slice of a much larger request line
+
 		browser: random(), expires: s.now().Add(s.ttl)}
 	s.mu.Lock()
 	defer s.mu.Unlock()

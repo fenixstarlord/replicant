@@ -67,7 +67,7 @@ func New(ctx context.Context, st *store.Store, cfg Config, log *slog.Logger) (*S
 	if log == nil {
 		log = slog.Default()
 	}
-	if err := prepareSessions(ctx, st, cfg.SSO != nil, enforced); err != nil {
+	if err := prepareSessions(ctx, st, cfg.SSO); err != nil {
 		return nil, fmt.Errorf("sessions: %w", err)
 	}
 	secret, err := loadSessionSecret(ctx, st, cfg.SessionSecret)

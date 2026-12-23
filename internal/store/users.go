@@ -299,7 +299,8 @@ func (s *Store) ListUsers(ctx context.Context, now time.Time) ([]User, error) {
 }
 
 // DisableUser withdraws access and ends the person's sessions at once.
-// Their identity stays bound, so nobody else can take it over.
+// Their identity stays bound, so nobody else can take it over. Open
+// invitations for or by them are withdrawn, so they leave no way back in.
 func (s *Store) DisableUser(ctx context.Context, id string, now time.Time) error {
 	return s.writeTx(ctx, func(c *sql.Conn) error {
 		res, err := c.ExecContext(ctx, `UPDATE users SET disabled_at = coalesce(disabled_at, ?) WHERE id = ?`, ts(now), id)
@@ -309,7 +310,7 @@ func (s *Store) DisableUser(ctx context.Context, id string, now time.Time) error
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNoSuchUser
 		}
-		if _, err := c.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE user_id = ? AND claimed_at IS NULL AND revoked_at IS NULL`, ts(now), id); err != nil {
+		if _, err := c.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE (user_id = ? OR created_by = ?) AND claimed_at IS NULL AND revoked_at IS NULL`, ts(now), id, id); err != nil {
 			return err
 		}
 		_, err = c.ExecContext(ctx, `UPDATE web_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`, ts(now), id)
