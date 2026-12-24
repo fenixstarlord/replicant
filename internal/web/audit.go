@@ -185,7 +185,7 @@ func (s *Server) repeatedNoise(e store.AuditEvent) bool {
 		return false
 	}
 	switch e.Detail {
-	case "not_invited", "disabled", string(oidcauth.ReasonWrongDomain), string(oidcauth.ReasonEmailUnverified):
+	case "not_invited", "not_allowed", "address_of_other_owner", "disabled", string(oidcauth.ReasonWrongDomain), string(oidcauth.ReasonEmailUnverified):
 		return false
 	}
 	key := e.Action + " " + e.Outcome + " " + e.Detail // a small fixed set

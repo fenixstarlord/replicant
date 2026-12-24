@@ -23,6 +23,8 @@ services:
       REPLICANT_SSO: "off"          # off | optional | enforced
       REPLICANT_SSO_URL: https://replicant.studio.example
       REPLICANT_SSO_DOMAIN: studio.example
+      # Who may sign in, exact primary addresses. Empty means nobody.
+      REPLICANT_GOOGLE_ALLOWED_EMAILS: "ana@studio.example:Ana,ben@studio.example:Ben"
       REPLICANT_GOOGLE_CLIENT_ID: change-me.apps.googleusercontent.com
       REPLICANT_GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
       REPLICANT_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook_url

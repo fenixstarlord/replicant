@@ -66,7 +66,7 @@ Dockerfile, docker-compose.yml
 | DB | SQLite via `modernc.org/sqlite` (pure Go, no cgo) | Plenty for this scale, single file, trivial backups |
 | Search | SQLite FTS5 with `trigram` tokenizer | Substring and fuzzy-ish matching on names, paths, and key metadata |
 | Web UI | Go `html/template` + htmx, embedded with `embed` | No JS build step, single binary |
-| Auth | Invitation-only Google Workspace sign-in (OIDC) → server-side sessions, plus one local emergency account; API tokens for the CLI. Shared password while `REPLICANT_SSO` is `off` or `optional` | Individual attribution and offboarding for three equal owners (ADR-005) |
+| Auth | Google Workspace sign-in (OIDC) for a fixed allowlist → server-side sessions, plus one local emergency account; API tokens for the CLI. Shared password while `REPLICANT_SSO` is `off` or `optional` | Individual attribution and offboarding for three equal owners (ADR-005) |
 
 **Verify in Phase 1:** `modernc.org/sqlite` supports FTS5 with the trigram tokenizer. If not, switch to `mattn/go-sqlite3` with the `sqlite_fts5` build tag (requires cgo in the Docker build).
 
@@ -232,7 +232,7 @@ entries_fts    -- FTS5 (trigram): file name, path
 api_tokens(id, name, token_hash, created_at, last_used_at, created_by)
 
 -- individual sign-in (migration 0008)
-users, user_identities(issuer, subject → user), invitations, web_sessions, audit_log
+users, user_identities(issuer, subject → user), owner_addresses, invitations, web_sessions, audit_log
 ```
 
 `scans.is_latest` is maintained on ingest. Search, browse, and duplicates default to latest scans only, with a toggle to include history.
@@ -246,7 +246,7 @@ users, user_identities(issuer, subject → user), invitations, web_sessions, aud
 5. **Clip/file detail:** normalized metadata grouped (Clip / Format / Camera / Exposure / Lens / Audio), each field with its source shown on hover, raw output per extractor (collapsed), the drive's physical location, other copies (same fingerprint on other drives), and the history of this path across scans.
 6. **Scan history:** per-drive list of scans with added/removed/changed counts. Pick any two scans to see the diff.
 7. **Duplicates:** groups by fingerprint (name+size fallback) across drives, with copy count and wasted bytes.
-8. **Settings:** create/revoke API tokens, upload a bundle, backup. **Owners:** invite, disable, sign out, recent activity.
+8. **Settings:** create/revoke API tokens, upload a bundle, backup. **Owners:** list, disable, sign out, recent activity.
 9. **Export:** CSV of current search results or a whole drive. Also export **ALE** for a search result, so a set of clips can go straight into Avid/Resolve.
 
 Mobile-friendly layout, since "which drive is it on?" gets asked from a phone.

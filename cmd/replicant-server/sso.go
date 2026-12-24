@@ -9,9 +9,12 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -87,13 +90,56 @@ func loadSSO(getenv func(string) string) (*web.SSOConfig, error) {
 		return nil, fmt.Errorf("session limits must satisfy 1m <= REPLICANT_SESSION_IDLE (%s) <= REPLICANT_SESSION_MAX (%s) <= %s", idle, limit, maxSessionMax)
 	}
 	domain = strings.ToLower(domain)
+	access, err := loadAccess(getenv, domain)
+	if err != nil {
+		return nil, err
+	}
+	if len(access.Allowed) > owners {
+		return nil, fmt.Errorf("REPLICANT_GOOGLE_ALLOWED_EMAILS has %d addresses, more than REPLICANT_SSO_MAX_OWNERS (%d)", len(access.Allowed), owners)
+	}
 	p, err := oidcauth.New(oidcauth.Config{Issuer: oidcauth.GoogleIssuer, ClientID: clientID, ClientSecret: secret,
 		RedirectURL: origin + web.CallbackPath, HostedDomain: domain})
 	if err != nil {
 		return nil, err
 	}
-	return &web.SSOConfig{Mode: mode, Origin: origin, Provider: p, Domain: domain, MaxUsers: owners, SessionIdle: idle, SessionMax: limit,
+	return &web.SSOConfig{Mode: mode, Origin: origin, Provider: p, Domain: domain, MaxUsers: owners, Access: access, SessionIdle: idle, SessionMax: limit,
 		EmergencyFile: emergencyFile(getenv), AlertURL: alertURL}, nil
+}
+
+// loadAccess reads who may sign in. The default is a fixed allowlist, and an
+// empty one lets nobody in. Invitations are a separate mode, not an
+// exception to the list.
+func loadAccess(getenv func(string) string, domain string) (store.Access, error) {
+	list := strings.TrimSpace(getenv("REPLICANT_GOOGLE_ALLOWED_EMAILS"))
+	switch mode := getenv("REPLICANT_GOOGLE_ACCESS_MODE"); mode {
+	case "", "allowlist":
+	case "invitation":
+		if list != "" {
+			return store.Access{}, errors.New("REPLICANT_GOOGLE_ALLOWED_EMAILS is not used with REPLICANT_GOOGLE_ACCESS_MODE=invitation; remove one of them")
+		}
+		return store.Access{Invitations: true}, nil
+	default:
+		return store.Access{}, fmt.Errorf("REPLICANT_GOOGLE_ACCESS_MODE must be allowlist or invitation, got %q", mode)
+	}
+	allowed := map[string]string{}
+	for i, item := range strings.Split(list, ",") {
+		if strings.TrimSpace(item) == "" {
+			continue // also a trailing comma
+		}
+		addr, name, _ := strings.Cut(item, ":")
+		email, err := store.NormalizeEmail(addr, domain)
+		if err == nil && strings.ContainsAny(name, "@;") { // a wrong separator must not hide an entry
+			err = errors.New("the display name contains another address")
+		}
+		if err != nil {
+			return store.Access{}, fmt.Errorf("REPLICANT_GOOGLE_ALLOWED_EMAILS, entry %d: %w; write address:Display Name, separated by commas", i+1, err)
+		}
+		if _, dup := allowed[email]; dup {
+			return store.Access{}, fmt.Errorf("REPLICANT_GOOGLE_ALLOWED_EMAILS, entry %d: address listed twice", i+1)
+		}
+		allowed[email] = strings.TrimSpace(name)
+	}
+	return store.Access{Allowed: allowed}, nil
 }
 
 func checkOrigin(origin string) error {
@@ -163,33 +209,46 @@ func checkSSOReady(ctx context.Context, st *store.Store, cfg *web.SSOConfig, log
 		}
 		log.Warn("emergency access is not available", "err", err)
 	}
-	active, pending, err := seats(ctx, st)
+	active, pending, unlisted, err := seats(ctx, st, cfg.Access)
 	if err != nil {
 		return err
 	}
-	if active+pending == 0 {
-		log.Warn("nobody can sign in with Google yet; run `replicant-server owner invite <email>`")
+	access := "allowlist"
+	switch {
+	case cfg.Access.Invitations:
+		access = "invitation"
+		if active+pending == 0 {
+			log.Warn("nobody can sign in with Google yet; run `replicant-server owner invite <email>`")
+		}
+	case len(cfg.Access.Allowed) == 0:
+		log.Warn("REPLICANT_GOOGLE_ALLOWED_EMAILS is empty: nobody can sign in with Google")
+	}
+	if unlisted > 0 {
+		log.Warn("some active owners are not on the allowlist and cannot sign in; disable them and review their API keys (`replicant-server owner list`)", "count", unlisted)
 	}
 	if cfg.AlertURL == "" {
 		log.Warn("REPLICANT_ALERT_WEBHOOK_FILE is not set: emergency logins are only in the audit log")
 	}
 	log.Info("individual sign-in is on", "mode", cfg.Mode, "url", cfg.Origin, "callback", cfg.Origin+web.CallbackPath,
-		"domain", cfg.Domain, "owners", active, "invitations", pending)
+		"domain", cfg.Domain, "access", access, "allowed", len(cfg.Access.Allowed), "owners", active, "invitations", pending)
 	return nil
 }
 
-func seats(ctx context.Context, st *store.Store) (active, pending int, err error) {
+func seats(ctx context.Context, st *store.Store, access store.Access) (active, pending, unlisted int, err error) {
 	users, err := st.ListUsers(ctx, time.Now())
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	for _, u := range users {
 		if u.Active() {
 			active++
+			if !access.Permits(u.Email) {
+				unlisted++
+			}
 		}
 	}
 	inv, err := st.ListInvitations(ctx, time.Now())
-	return active, len(inv), err
+	return active, len(inv), unlisted, err
 }
 
 // auditHost records a command run on the server. Whoever ran it had shell
@@ -221,11 +280,16 @@ func newOwnerCmd() *cobra.Command {
 		return "", errors.New("set REPLICANT_SSO_DOMAIN to the approved Workspace domain")
 	}
 	invite := &cobra.Command{
-		Use: "invite <email>", Short: "Let one Google Workspace account become an owner (valid 7 days, once)", Args: cobra.ExactArgs(1),
+		Use: "invite <email>", Short: "Let one Google Workspace account become an owner (valid 7 days, once; invitation mode only)", Args: cobra.ExactArgs(1),
 		RunE: withStore(func(cmd *cobra.Command, st *store.Store, args []string) error {
 			d, err := domain()
 			if err != nil {
 				return err
+			}
+			if access, err := loadAccess(os.Getenv, d); err != nil {
+				return err
+			} else if !access.Invitations {
+				return errors.New("access is a fixed list: add the address to REPLICANT_GOOGLE_ALLOWED_EMAILS and restart (invitations need REPLICANT_GOOGLE_ACCESS_MODE=invitation)")
 			}
 			limit, err := maxOwners(os.Getenv)
 			if err != nil {
@@ -242,7 +306,7 @@ func newOwnerCmd() *cobra.Command {
 	invite.Flags().StringVar(&name, "name", "", "display name")
 	cmd.AddCommand(invite)
 	cmd.AddCommand(&cobra.Command{
-		Use: "list", Short: "List owners and pending invitations", Args: cobra.NoArgs,
+		Use: "list", Short: "List owners, allowed addresses and pending invitations", Args: cobra.NoArgs,
 		RunE: withStore(func(cmd *cobra.Command, st *store.Store, _ []string) error {
 			users, err := st.ListUsers(cmd.Context(), time.Now())
 			if err != nil {
@@ -252,14 +316,28 @@ func newOwnerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Listing works before SSO is configured, so no domain is fine.
+			access := store.Access{Invitations: true}
+			if d, err := domain(); err == nil {
+				if access, err = loadAccess(os.Getenv, d); err != nil {
+					return err
+				}
+			}
+			waiting := maps.Clone(access.Allowed)
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 2, 4, 2, ' ', 0)
 			fmt.Fprintln(w, "ID\tNAME\tEMAIL\tSTATUS\tSESSIONS")
 			for _, u := range users {
 				status := "active"
 				if !u.Active() {
 					status = "disabled"
+				} else if !access.Permits(u.Email) {
+					status = "not on the allowlist"
 				}
+				delete(waiting, u.Email)
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\n", u.ID, u.Name, u.Email, status, u.Sessions)
+			}
+			for _, email := range slices.Sorted(maps.Keys(waiting)) {
+				fmt.Fprintf(w, "-\t%s\t%s\tallowed, not signed in yet\t\n", waiting[email], email)
 			}
 			for _, i := range inv {
 				status := "invited until " + i.ExpiresAt.Local().Format("2006-01-02 15:04")
@@ -294,6 +372,9 @@ func newOwnerCmd() *cobra.Command {
 			limit, err := maxOwners(os.Getenv)
 			if err != nil {
 				return err
+			}
+			if os.Getenv("REPLICANT_GOOGLE_ACCESS_MODE") != "invitation" {
+				limit = math.MaxInt // the allowlist is the limit
 			}
 			if err := st.EnableUser(cmd.Context(), args[0], limit, time.Now()); err != nil {
 				return err
@@ -353,6 +434,9 @@ func newOwnerCmd() *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "invitation %d created: the next sign-in as %s replaces the Google account of %s\n", id, args[1], args[0])
+			if access, err := loadAccess(os.Getenv, d); err == nil && !access.Permits(args[1]) {
+				fmt.Fprintln(cmd.OutOrStdout(), "that address is not on the allowlist yet; add it to REPLICANT_GOOGLE_ALLOWED_EMAILS and restart")
+			}
 			return auditHost(cmd.Context(), st, "owner.relink", "user:"+args[0])
 		}),
 	})

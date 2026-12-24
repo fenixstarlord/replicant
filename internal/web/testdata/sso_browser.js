@@ -9,7 +9,7 @@ const { ORIGIN, TUNNEL, EMERGENCY_PASSWORD, SCREENSHOTS } = process.env;
   const shot = async (page, name) => SCREENSHOTS && page.screenshot({ path: `${SCREENSHOTS}/${name}.png` });
   const step = (s) => console.log('ok', s);
 
-  // Uninvited and personal accounts.
+  // Unlisted and personal accounts.
   let page = await open();
   await page.goto(ORIGIN + '/search?q=x&iso_min=800');
   await shot(page, 'login');
@@ -21,9 +21,9 @@ const { ORIGIN, TUNNEL, EMERGENCY_PASSWORD, SCREENSHOTS } = process.env;
     assert.equal((await page.context().cookies()).length, 0);
   }
   await shot(page, 'denied');
-  step('uninvited and personal accounts are denied without a cookie');
+  step('unlisted and personal accounts are denied without a cookie');
 
-  // Invited owner, back to the page first asked for.
+  // Allowed owner, back to the page first asked for.
   await page.goto(ORIGIN + '/search?q=x&iso_min=800');
   await page.click('text=Sign in with Google');
   await page.click('text=ana@studio.example');
@@ -31,16 +31,14 @@ const { ORIGIN, TUNNEL, EMERGENCY_PASSWORD, SCREENSHOTS } = process.env;
   const c = (await page.context().cookies()).find((k) => k.name === '__Host-replicant_sso');
   assert.ok(c && c.secure && c.httpOnly && c.sameSite === 'Lax');
   assert.equal(await page.evaluate(() => document.cookie), '');
-  await page.getByRole('link', { name: 'ana', exact: true }).waitFor();
-  step('invited owner signs in, returns to the requested page, is named in the header');
+  await page.getByRole('link', { name: 'ANA', exact: true }).waitFor();
+  step('allowed owner signs in, returns to the requested page, is named in the header');
 
-  // Real form posts pass the cross-origin check.
   await page.goto(ORIGIN + '/settings/owners');
-  await page.fill('input[name=email]', 'ben@studio.example');
-  await page.click('button:has-text("Invite")');
-  await page.waitForSelector('text=Invited. They can now sign in');
+  assert.ok(await page.locator('tr:has-text("ben@studio.example")').getByText('allowed').isVisible());
+  assert.equal(await page.locator('button:has-text("Invite")').count(), 0);
   await shot(page, 'owners');
-  step('owner invites another owner');
+  step('owners page shows the allowlist and offers no invitations');
 
   // Revoked elsewhere: the open page leaves by itself at the next poll.
   const other = await page.context().newPage();

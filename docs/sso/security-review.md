@@ -22,12 +22,16 @@ Found earlier in the self-review: polling could extend emergency sessions past t
 back to the previous release would have revived old cookies; and the existing `next` parameter of
 `/login` allowed a redirect to another site. That last one is fixed with SSO off too.
 
+The fixed allowlist replaced invitations as the default after that review. It has its own tests, but the
+independent reviewer has not seen it.
+
 ## Checked
 
 - **Google response:** issuer, signature, audience, expiry, nonce, PKCE, exact `hd`, verified email.
   State is single-use and bound to the browser.
-- **Who gets in:** issuer and subject decide, never the email. Seat limit and one-use invitations hold
-  under parallel requests.
+- **Who gets in:** the address must be on the allowlist at every sign-in and every request; issuer and
+  subject decide who it is. One account per address, also under parallel requests. An address never
+  passes to another Google account. Disabling outranks the list.
 - **Sessions:** only hashes stored, new token at each login, ended on logout, disable and replacement,
   idle and absolute limits.
 - **API keys:** a bad key gets a JSON 401 and never falls back to a cookie. Keys cannot manage owners or
@@ -38,7 +42,7 @@ back to the previous release would have revived old cookies; and the existing `n
   audit log.
 - **Rollback:** tried with the actual previous release on the same database.
 
-To check the tests themselves, 25 protections were removed one at a time. A test failed each time.
+To check the tests themselves, 35 protections were removed one at a time. A test failed each time.
 
 ## Remaining risks
 
@@ -51,9 +55,12 @@ To check the tests themselves, 25 protections were removed one at a time. A test
 - **API keys do not expire** and survive both the cutover and offboarding. They can also read the
   catalog's web pages and download backups, as before.
 - **The emergency account is shared,** so the audit log cannot say which administrator used it.
-- **An invitation belongs to whoever holds the address** while it is open.
+- **The first Google account to sign in with a listed address gets that place.** Check each address before
+  adding it, and have everyone sign in soon.
+- **Google 2-step verification is not checked by Replicant.** Enforce it in Google first.
+- **Changing the allowlist needs a restart.** To remove someone at once, disable them.
 - **Google suspension does not end an open session.** Disable the owner in Replicant.
-- **Owners are equal.** Any owner can invite or disable others.
+- **Owners are equal.** Any owner can disable others.
 
 **Operational:**
 

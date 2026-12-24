@@ -16,15 +16,33 @@ import (
 const InviteTTL = 7 * 24 * time.Hour
 
 // Errors of the identity functions. Sign-in callers must show the same
-// message for ErrNotInvited and ErrUserDisabled.
+// message for ErrNotInvited, ErrNotAllowed, ErrAddressBound and
+// ErrUserDisabled.
 var (
 	ErrNotInvited   = errors.New("not invited")
 	ErrUserDisabled = errors.New("access is disabled")
+	ErrNotAllowed   = errors.New("address is not on the allowlist")
+	ErrAddressBound = errors.New("address belongs to another owner")
 	ErrUserLimit    = errors.New("every owner seat is taken; disable someone or revoke an invitation first")
 	ErrInvalidEmail = errors.New("not a valid email address in the approved domain")
 	ErrEmailInUse   = errors.New("that address belongs to an active owner or has a pending invitation")
 	ErrNoSuchUser   = errors.New("no such owner")
 )
+
+// Access says how a Google account becomes and stays an owner. The zero value
+// lets nobody in.
+type Access struct {
+	// Allowed is the fixed list: lower-case address to display name.
+	Allowed map[string]string
+	// Invitations replaces the list with one-use invitations.
+	Invitations bool
+}
+
+// Permits reports whether an owner with this address may be signed in.
+func (a Access) Permits(email string) bool {
+	_, ok := a.Allowed[strings.ToLower(email)]
+	return ok || a.Invitations
+}
 
 // User is an individual owner.
 type User struct {
@@ -93,9 +111,9 @@ func (s *Store) writeTx(ctx context.Context, f func(c *sql.Conn) error) error {
 	return err
 }
 
-// normalizeEmail lower-cases an address and checks that it is a bare
+// NormalizeEmail lower-cases an address and checks that it is a bare
 // address in domain.
-func normalizeEmail(email, domain string) (string, error) {
+func NormalizeEmail(email, domain string) (string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	a, err := mail.ParseAddress(email)
 	if err != nil || a.Address != email || domain == "" || !strings.HasSuffix(email, "@"+strings.ToLower(domain)) {
@@ -129,7 +147,7 @@ func (s *Store) Relink(ctx context.Context, userID, email, domain, by string, no
 }
 
 func (s *Store) invite(ctx context.Context, email, name, userID, domain, by string, limit int, now time.Time) (id int64, err error) {
-	if email, err = normalizeEmail(email, domain); err != nil {
+	if email, err = NormalizeEmail(email, domain); err != nil {
 		return 0, err
 	}
 	err = s.writeTx(ctx, func(c *sql.Conn) error {
@@ -202,14 +220,21 @@ func (s *Store) ListInvitations(ctx context.Context, now time.Time) ([]Invitatio
 }
 
 // SignIn resolves a validated provider identity to an owner. A bound
-// identity wins over everything else, so neither a renamed nor a reassigned
-// email can change who someone is. An unknown identity needs a pending
-// invitation for its email, which is consumed in the same transaction.
-func (s *Store) SignIn(ctx context.Context, issuer, subject, email string, now time.Time) (userID string, claimed bool, err error) {
+// identity decides who someone is, whatever their email says now.
+//
+// With an allowlist, the current email must be on it at every sign-in. The
+// first sign-in binds the address to its owner; a different Google account
+// with the same address is refused, unless the server's administrator
+// relinked it. With invitations, an unknown identity needs a pending one for
+// its email, which is used up in the same transaction.
+func (s *Store) SignIn(ctx context.Context, issuer, subject, email string, access Access, now time.Time) (userID string, claimed bool, err error) {
 	if issuer == "" || subject == "" || email == "" {
 		return "", false, ErrNotInvited
 	}
 	email = strings.ToLower(email)
+	if !access.Permits(email) {
+		return "", false, ErrNotAllowed
+	}
 	err = s.writeTx(ctx, func(c *sql.Conn) error {
 		var disabled sql.NullString
 		err := c.QueryRowContext(ctx, `SELECT u.id, u.disabled_at FROM user_identities i JOIN users u ON u.id = i.user_id
@@ -218,8 +243,11 @@ func (s *Store) SignIn(ctx context.Context, issuer, subject, email string, now t
 			if disabled.Valid {
 				return ErrUserDisabled
 			}
-			_, err = c.ExecContext(ctx, `UPDATE users SET email = ?, last_login_at = ? WHERE id = ?`, email, ts(now), userID)
-			return err
+			if _, err := c.ExecContext(ctx, `UPDATE users SET email = ?, name = coalesce(nullif(?, ''), name), last_login_at = ? WHERE id = ?`,
+				email, access.Allowed[email], ts(now), userID); err != nil {
+				return err
+			}
+			return bindAddress(ctx, c, email, userID, access, now)
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -229,9 +257,13 @@ func (s *Store) SignIn(ctx context.Context, issuer, subject, email string, now t
 		var name string
 		var relink sql.NullString
 		err = c.QueryRowContext(ctx, `SELECT id, name, user_id FROM invitations
-			WHERE email = ? AND claimed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`, email, ts(now)).Scan(&invite, &name, &relink)
+			WHERE email = ? AND claimed_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND (? OR user_id IS NOT NULL)`,
+			email, ts(now), access.Invitations).Scan(&invite, &name, &relink)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotInvited
+			if access.Invitations {
+				return ErrNotInvited
+			}
+			name, err = access.Allowed[email], nil
 		}
 		if err != nil {
 			return err
@@ -265,6 +297,9 @@ func (s *Store) SignIn(ctx context.Context, issuer, subject, email string, now t
 			issuer, subject, userID, ts(now)); err != nil {
 			return err
 		}
+		if err := bindAddress(ctx, c, email, userID, access, now); err != nil || invite == 0 {
+			return err
+		}
 		_, err = c.ExecContext(ctx, `UPDATE invitations SET claimed_at = ?, claimed_by = ? WHERE id = ?`, ts(now), userID, invite)
 		return err
 	})
@@ -272,6 +307,24 @@ func (s *Store) SignIn(ctx context.Context, issuer, subject, email string, now t
 		return "", false, err
 	}
 	return userID, claimed, nil
+}
+
+// bindAddress records that email belongs to an owner. On an allowlist an
+// address never changes hands; an invitation is a deliberate reassignment.
+func bindAddress(ctx context.Context, c *sql.Conn, email, userID string, access Access, now time.Time) error {
+	if !access.Invitations {
+		var owner string
+		err := c.QueryRowContext(ctx, `SELECT user_id FROM owner_addresses WHERE email = ?`, email).Scan(&owner)
+		if err == nil && owner != userID {
+			return ErrAddressBound
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	_, err := c.ExecContext(ctx, `INSERT INTO owner_addresses(email, user_id, created_at) VALUES (?, ?, ?)
+		ON CONFLICT(email) DO UPDATE SET user_id = excluded.user_id`, email, userID, ts(now))
+	return err
 }
 
 // ListUsers returns every owner, active ones first.

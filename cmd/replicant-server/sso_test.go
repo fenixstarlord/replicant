@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,8 @@ func ssoEnv(t *testing.T) map[string]string {
 		t.Fatal(err)
 	}
 	return map[string]string{"REPLICANT_SSO": "enforced", "REPLICANT_SSO_URL": "https://replicant.example.com", "REPLICANT_SSO_DOMAIN": "Example.com",
-		"REPLICANT_GOOGLE_CLIENT_ID": "id", "REPLICANT_GOOGLE_CLIENT_SECRET_FILE": f}
+		"REPLICANT_GOOGLE_CLIENT_ID": "id", "REPLICANT_GOOGLE_CLIENT_SECRET_FILE": f,
+		"REPLICANT_GOOGLE_ALLOWED_EMAILS": " Ana@example.com:Ana B , ben@example.com,"}
 }
 
 func TestLoadSSO(t *testing.T) {
@@ -38,6 +40,14 @@ func TestLoadSSO(t *testing.T) {
 	}
 	if cfg.Mode != web.SSOEnforced || cfg.Domain != "example.com" || cfg.MaxUsers != 3 || cfg.SessionIdle != 12*time.Hour || cfg.SessionMax != 168*time.Hour {
 		t.Errorf("cfg = %+v", cfg)
+	}
+
+	want := map[string]string{"ana@example.com": "Ana B", "ben@example.com": ""}
+	if cfg.Access.Invitations || !maps.Equal(cfg.Access.Allowed, want) {
+		t.Errorf("access = %+v", cfg.Access)
+	}
+	if a, err := loadAccess(func(string) string { return "" }, "example.com"); err != nil || a.Invitations || a.Permits("ana@example.com") {
+		t.Errorf("no settings must mean an empty allowlist: %+v %v", a, err)
 	}
 
 	empty := filepath.Join(t.TempDir(), "empty")
@@ -58,6 +68,13 @@ func TestLoadSSO(t *testing.T) {
 		"bad duration":       {"REPLICANT_SESSION_IDLE", "12"},
 		"idle over max":      {"REPLICANT_SESSION_IDLE", "200h"},
 		"endless session":    {"REPLICANT_SESSION_MAX", "9000h"},
+		"typo in access":     {"REPLICANT_GOOGLE_ACCESS_MODE", "allow"},
+		"list and invites":   {"REPLICANT_GOOGLE_ACCESS_MODE", "invitation"},
+		"other domain":       {"REPLICANT_GOOGLE_ALLOWED_EMAILS", "ana@other.example:Ana"},
+		"wildcard":           {"REPLICANT_GOOGLE_ALLOWED_EMAILS", "@example.com"},
+		"wrong separator":    {"REPLICANT_GOOGLE_ALLOWED_EMAILS", "ana@example.com:Ana;ben@example.com:Ben;cat"},
+		"listed twice":       {"REPLICANT_GOOGLE_ALLOWED_EMAILS", "ana@example.com:Ana,Ana@Example.com:B"},
+		"over the limit":     {"REPLICANT_GOOGLE_ALLOWED_EMAILS", "a@example.com,b@example.com,c@example.com,d@example.com"},
 		"no seats":           {"REPLICANT_SSO_MAX_OWNERS", "0"},
 		"missing alert file": {"REPLICANT_ALERT_WEBHOOK_FILE", "/nonexistent"},
 		"alert is not a URL": {"REPLICANT_ALERT_WEBHOOK_FILE", env["REPLICANT_GOOGLE_CLIENT_SECRET_FILE"]},

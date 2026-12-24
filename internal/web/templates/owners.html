@@ -1,6 +1,6 @@
 {{define "content"}}
 <h1>Owners</h1>
-<p class="muted text-sm mt-1">The people who can use Replicant. Every owner has the same access. A Google account alone is not enough: someone has to be invited here first.</p>
+<p class="muted text-sm mt-1">The people who can use Replicant. Every owner has the same access. A Google account alone is not enough: {{if .Invite}}someone has to be invited here first.{{else}}its address has to be on the allowlist in the server settings.{{end}}</p>
 {{if .Message}}<div role="alert" class="alert alert-success text-sm my-3">{{.Message}}</div>{{end}}
 {{if .Error}}<div role="alert" class="alert alert-error text-sm my-3">{{.Error}}</div>{{end}}
 <div class="overflow-x-auto rounded-box border border-base-300 bg-base-100 my-4"><table class="table table-sm">
@@ -8,7 +8,7 @@
 {{range .Users}}<tr class="hover">
   <td class="font-medium">{{.Label}}{{if eq .ID $.Identity.UserID}} <span class="badge badge-ghost badge-xs">you</span>{{end}}</td>
   <td>{{.Email}}</td>
-  <td>{{if .Active}}<span class="badge badge-success badge-xs">active</span>{{else}}<span class="badge badge-ghost badge-xs">disabled</span>{{end}}</td>
+  <td>{{if and .Active (index $.Unlisted .ID)}}<span class="badge badge-warning badge-xs">not on the allowlist</span>{{else if .Active}}<span class="badge badge-success badge-xs">active</span>{{else}}<span class="badge badge-ghost badge-xs">disabled</span>{{end}}</td>
   <td>{{if .LastLoginAt}}{{tm .LastLoginAt}}{{else}}<span class="muted">—</span>{{end}}</td>
   <td>{{.Sessions}}</td>
   <td class="text-right whitespace-nowrap">
@@ -17,10 +17,14 @@
     {{else}}<form method="post" action="/settings/owners/{{.ID}}/enable" class="inline"><button class="btn btn-xs btn-ghost">Enable</button></form>{{end}}
   </td>
 </tr>{{else}}<tr><td colspan="6" class="muted text-center py-6">Nobody has signed in yet.</td></tr>{{end}}
+{{range $email, $name := .Waiting}}<tr class="hover">
+  <td class="font-medium">{{or $name "—"}}</td><td>{{$email}}</td><td><span class="badge badge-ghost badge-xs">allowed</span></td>
+  <td><span class="muted">not yet</span></td><td>0</td><td></td>
+</tr>{{end}}
 </tbody></table></div>
 <p class="muted text-sm">Sessions end after {{limit .SessionIdle}} without use and {{limit .SessionMax}} at most. Suspending someone in Google does not sign them out here; disable them.</p>
 
-<h2>Invitations</h2>
+{{if .Invite}}<h2>Invitations</h2>
 <div class="card bg-base-100 border border-base-300 my-3"><div class="card-body">
   <form method="post" action="/settings/owners/invite" class="flex gap-2 items-end flex-wrap">
     <label class="form-control"><span class="label-text">Google Workspace email</span><input type="email" class="input input-bordered input-sm w-64" name="email" placeholder="name@{{.Domain}}" required></label>
@@ -29,7 +33,7 @@
     <span class="muted text-sm basis-full">Up to {{.MaxUsers}} owners. Replicant sends no email; tell the person to sign in within 7 days.</span>
   </form>
   {{range .Invitations}}<div class="flex items-center gap-2 text-sm"><span class="font-medium">{{.Email}}</span>{{if .UserID}}<span class="badge badge-warning badge-xs">replaces an owner's Google account</span>{{end}}<span class="muted">expires {{datetime .ExpiresAt}}</span><form method="post" action="/settings/owners/invitations/{{.ID}}/revoke" class="inline"><button class="btn btn-xs btn-ghost text-error">Revoke</button></form></div>{{end}}
-</div></div>
+</div></div>{{end}}
 
 {{if .EmergencySessions}}<div role="alert" class="alert alert-warning text-sm my-3">Emergency sessions open: {{.EmergencySessions}}. <form method="post" action="/settings/owners/emergency/sign-out" class="inline"><button class="btn btn-xs">End them</button></form></div>{{end}}
 

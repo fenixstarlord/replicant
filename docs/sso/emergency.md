@@ -57,8 +57,8 @@ http://<home-assistant-lan-ip>:8123/api/webhook/<random id>
 
 ## Use
 
-`https://replicant.studio.example/login/emergency` → password and code. Then use the Owners page to
-let people back in, and log out.
+`https://replicant.studio.example/login/emergency` → password and code. The Owners page can
+enable a disabled owner. Adding an address needs the server settings. Log out afterwards.
 
 **DNS, the proxy or the certificate is broken?** The login needs a secure connection, and an SSH
 tunnel to the server counts as one:

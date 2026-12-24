@@ -41,8 +41,7 @@ func TestSSOInBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.cfg.SSO.Origin, e.cfg.SSO.Provider, e.cfg.SSO.Now = origin, p, time.Now
-	e.restart()
-	e.invite("ana")
+	e.allow("ana", "ben")
 	e.idp.Choices(account("ana"), account("sam"), oidctest.Identity{Subject: "g", Email: "ana@gmail.com"})
 
 	cmd := exec.Command("node", "testdata/sso_browser.js")

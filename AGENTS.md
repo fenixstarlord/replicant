@@ -81,7 +81,7 @@ same change unless asked.
 5. **Metadata only.** No thumbnails, no frame decoding, no transcoding, no moving or deleting
    media. These are explicit v1 non-goals; do not add them "while you're there".
 6. **Individual owners, no roles** (2026-12-23, ADR-005; replaces "no multi-user auth"). Google
-   Workspace proves who someone is, an invitation in Replicant decides whether they get in, and every
+   Workspace proves who someone is, a fixed allowlist in the settings decides whether they get in, and every
    owner has equal access. One local emergency account, API tokens for machines. No public
    registration, guests, domain-wide access, permission levels, or shared login with other apps. App
    access never grants anything on the host. Do not add roles.
@@ -404,7 +404,9 @@ context covers the whole command, upload included, so a cancel at any stage exit
   default and then identical to the old behaviour. `cmd/replicant-server/sso.go` reads the settings
   and has the `owner`, `emergency`, `audit` and `sso-check` commands; `internal/web/sso.go` has the
   flow and sessions, `emergency.go` the break-glass login, `audit.go` the audit log. Rules to keep:
-  identity is issuer + subject, never email; sessions are rows checked on every request; a bad bearer
+  identity is issuer + subject, never email; `store.Access` (allowlist by default, zero value denies all,
+  invitations only as a separate mode) is checked at sign-in and on every request; sessions are
+  rows, checked on every request too; a bad bearer
   token never falls back to a cookie; `/api/` answers 401 JSON, never a redirect; every new
   state-changing route needs an entry in `auditActions` (a test fails otherwise); polling endpoints
   belong in `backgroundPoll` so they do not keep sessions alive; audit rows hold IDs and codes, never

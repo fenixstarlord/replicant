@@ -16,6 +16,7 @@ approval.
 
 | What | Where | Notes |
 |---|---|---|
+| Allowed addresses | `REPLICANT_GOOGLE_ALLOWED_EMAILS` in the settings | [owners.md](owners.md#the-allowlist); exact primary addresses |
 | Google OAuth client, one per environment | [google-setup.md](google-setup.md) | Redirect URI exactly `https://replicant.studio.example/auth/google/callback` |
 | Client secret | `replicant-secrets/google_client_secret` | one line, owner 568:568, mode 0400 |
 | Alert webhook URL | `replicant-secrets/alert_webhook_url` | same; the URL is a secret |
@@ -47,9 +48,9 @@ Follow [migration.md](migration.md): staging first, then production `off` → `o
 Real Google (cannot be tested without it):
 
 - [ ] Each of the three owners signs in and sees their name in the header
-- [ ] A studio account that was not invited is refused, and `owner list` is unchanged
+- [ ] A studio account that is not on the allowlist is refused, and `owner list` is unchanged
 - [ ] A personal Gmail account is refused
-- [ ] `replicant-server audit` shows these as `not_invited` and `wrong_domain`
+- [ ] `replicant-server audit` shows these as `not_allowed` and `wrong_domain`
 - [ ] Cookie `__Host-replicant_sso` is Secure and HttpOnly in the browser's developer tools
 - [ ] Google asks for 2-step verification on a fresh device
 
@@ -64,6 +65,7 @@ Sessions and recovery:
 
 - [ ] Log out; the Back button shows nothing
 - [ ] "Sign out everywhere" closes an open page within seconds
+- [ ] Take an owner off the allowlist and restart: their open page goes to the login page
 - [ ] Disable an owner, confirm session and new sign-in both fail, enable again
 - [ ] **Each** administrator completes an emergency login alone, and the alert arrives
 - [ ] Emergency login through the SSH tunnel, with outbound internet blocked on staging

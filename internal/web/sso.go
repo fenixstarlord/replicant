@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -44,11 +46,21 @@ type SSOConfig struct {
 	Provider      *oidcauth.Provider
 	Domain        string // approved Workspace domain, for invitations
 	MaxUsers      int    // owner seats
+	Access        store.Access
 	SessionIdle   time.Duration
 	SessionMax    time.Duration
 	EmergencyFile string // credentials written by `replicant-server emergency init`
 	AlertURL      string // webhook told about emergency logins; optional
 	Now           func() time.Time
+}
+
+// Seats is the limit for re-enabling an owner. An allowlist is its own
+// limit: owners who left it must not block the ones on it.
+func (c *SSOConfig) Seats() int {
+	if c.Access.Invitations {
+		return c.MaxUsers
+	}
+	return math.MaxInt
 }
 
 // ssoState is what SSO needs at run time.
@@ -71,6 +83,12 @@ func newSSOState(cfg *SSOConfig) (*ssoState, error) {
 	}
 	if cfg.Provider == nil || cfg.Domain == "" || cfg.MaxUsers < 1 || cfg.SessionIdle <= 0 || cfg.SessionMax < cfg.SessionIdle || cfg.EmergencyFile == "" {
 		return nil, errors.New("incomplete SSO configuration")
+	}
+	if cfg.Access.Invitations && len(cfg.Access.Allowed) > 0 {
+		return nil, errors.New("SSO uses either an allowlist or invitations, not both")
+	}
+	if len(cfg.Access.Allowed) > cfg.MaxUsers {
+		return nil, fmt.Errorf("the SSO allowlist has %d addresses, more than the limit of %d owners", len(cfg.Access.Allowed), cfg.MaxUsers)
 	}
 	u, err := url.Parse(cfg.Origin)
 	if err != nil || u.Host == "" || cfg.Origin != u.Scheme+"://"+u.Host {
@@ -137,8 +155,10 @@ func (s *Server) ssoRoutes() {
 	m.HandleFunc("GET /login/emergency", s.handleEmergencyForm)
 	m.HandleFunc("POST /login/emergency", s.handleEmergencyLogin)
 	m.Handle("GET /settings/owners", auth(s.handleOwners))
-	m.Handle("POST /settings/owners/invite", auth(s.handleOwnerInvite))
-	m.Handle("POST /settings/owners/invitations/{id}/revoke", auth(s.handleInvitationRevoke))
+	if s.cfg.SSO.Access.Invitations {
+		m.Handle("POST /settings/owners/invite", auth(s.handleOwnerInvite))
+		m.Handle("POST /settings/owners/invitations/{id}/revoke", auth(s.handleInvitationRevoke))
+	}
 	m.Handle("POST /settings/owners/{user}/disable", auth(s.handleOwnerDisable))
 	m.Handle("POST /settings/owners/{user}/enable", auth(s.handleOwnerEnable))
 	m.Handle("POST /settings/owners/{user}/sign-out", auth(s.handleOwnerSignOut))
@@ -186,6 +206,9 @@ func prepareSessions(ctx context.Context, st *store.Store, cfg *SSOConfig) error
 	if err := st.PruneSessions(ctx, time.Now()); err != nil {
 		return err
 	}
+	if err := endUnlisted(ctx, st, cfg); err != nil {
+		return err
+	}
 	if mode, err := st.GetSetting(ctx, legacyRevoked); err != nil || mode == string(cfg.Mode) {
 		return err
 	}
@@ -198,6 +221,28 @@ func prepareSessions(ctx context.Context, st *store.Store, cfg *SSOConfig) error
 		return err
 	}
 	return st.SetSetting(ctx, legacyRevoked, string(cfg.Mode))
+}
+
+// endUnlisted ends the sessions of owners who are no longer on the
+// allowlist, so putting an address back later does not revive them.
+func endUnlisted(ctx context.Context, st *store.Store, cfg *SSOConfig) error {
+	users, err := st.ListUsers(ctx, time.Now())
+	if err != nil {
+		return err
+	}
+	for _, u := range users {
+		if u.Sessions == 0 || cfg.Access.Permits(u.Email) {
+			continue
+		}
+		if _, err := st.RevokeUserSessions(ctx, u.ID, time.Now()); err != nil {
+			return err
+		}
+		if err := st.Audit(ctx, store.AuditEvent{At: time.Now(), RequestID: rand.Text(), ActorKind: store.ActorHost,
+			Action: "owner.sign_out", Outcome: store.OutcomeSuccess, Target: "user:" + u.ID, Detail: "not_allowed"}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // withEpoch derives the cookie signing key for the current epoch. Without
@@ -232,6 +277,9 @@ func (s *Server) sessionIdentity(r *http.Request) (Identity, error) {
 	}
 	if ss.Kind == store.SessionEmergency {
 		return Identity{Auth: "emergency", UserName: "Emergency access"}, nil
+	}
+	if !s.cfg.SSO.Access.Permits(ss.User.Email) {
+		return Identity{}, errUnauthenticated
 	}
 	return Identity{Auth: "session", UserID: ss.User.ID, UserName: ss.User.Label()}, nil
 }
@@ -298,7 +346,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request) error {
 // Messages for the login page. They never say whether an account exists, is
 // disabled, or belongs to the wrong organization.
 var loginMessages = map[string]string{
-	"denied":      "This Google account doesn't have access to Replicant. Ask an owner to invite you, and use your studio account.",
+	"denied":      "This Google account doesn't have access to Replicant. Use your studio account, or ask an owner for access.",
 	"cancelled":   "Google sign-in was cancelled.",
 	"expired":     "That sign-in attempt expired or was already used. Please try again.",
 	"unavailable": "Google sign-in is unavailable right now. Try again in a moment.",
@@ -369,10 +417,16 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	userID, claimed, err := s.store.SignIn(r.Context(), claims.Issuer, claims.Subject, claims.Email, s.cfg.SSO.Now())
+	userID, claimed, err := s.store.SignIn(r.Context(), claims.Issuer, claims.Subject, claims.Email, s.cfg.SSO.Access, s.cfg.SSO.Now())
 	switch {
 	case errors.Is(err, store.ErrNotInvited):
 		done("denied", store.OutcomeDenied, "not_invited", "")
+		return
+	case errors.Is(err, store.ErrNotAllowed):
+		done("denied", store.OutcomeDenied, "not_allowed", "")
+		return
+	case errors.Is(err, store.ErrAddressBound):
+		done("denied", store.OutcomeDenied, "address_of_other_owner", "")
 		return
 	case errors.Is(err, store.ErrUserDisabled):
 		done("denied", store.OutcomeDenied, "disabled", "")
@@ -384,7 +438,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	id := Identity{Auth: "session", UserID: userID}
 	if claimed {
-		s.audit(r, id, store.AuditEvent{Action: "invitation.claim", Outcome: store.OutcomeSuccess, Target: "user:" + userID})
+		s.audit(r, id, store.AuditEvent{Action: "owner.bind", Outcome: store.OutcomeSuccess, Target: "user:" + userID})
 	}
 	// No session without a record of it.
 	if err := s.audit(r, id, store.AuditEvent{Action: "google.login", Outcome: store.OutcomeSuccess}); err != nil {
@@ -440,7 +494,14 @@ func (s *Server) handleOwners(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err, "audit log")
 		return
 	}
-	s.render(w, r, "owners", map[string]any{"Title": "Owners", "Users": users, "Invitations": invites, "Domain": s.cfg.SSO.Domain,
+	access := s.cfg.SSO.Access
+	unlisted := map[string]bool{} // by owner ID
+	waiting := maps.Clone(access.Allowed)
+	for _, u := range users {
+		unlisted[u.ID] = !access.Permits(u.Email)
+		delete(waiting, u.Email)
+	}
+	s.render(w, r, "owners", map[string]any{"Title": "Owners", "Invite": access.Invitations, "Unlisted": unlisted, "Waiting": waiting, "Users": users, "Invitations": invites, "Domain": s.cfg.SSO.Domain,
 		"MaxUsers": s.cfg.SSO.MaxUsers, "EmergencySessions": emergency, "Events": events,
 		"SessionMax": s.cfg.SSO.SessionMax, "SessionIdle": s.cfg.SSO.SessionIdle,
 		"Message": r.URL.Query().Get("msg"), "Error": r.URL.Query().Get("err")})
@@ -490,6 +551,9 @@ func (s *Server) handleOwnerDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg := "Access disabled, all sessions ended, and any open invitations they sent withdrawn."
+	if !s.cfg.SSO.Access.Invitations {
+		msg = "Access disabled and all sessions ended. Also take them off the allowlist in the server settings."
+	}
 	if len(keys) > 0 {
 		names := make([]string, len(keys))
 		for i, k := range keys {
@@ -501,7 +565,7 @@ func (s *Server) handleOwnerDisable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOwnerEnable(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.EnableUser(r.Context(), r.PathValue("user"), s.cfg.SSO.MaxUsers, s.cfg.SSO.Now()); err != nil {
+	if err := s.store.EnableUser(r.Context(), r.PathValue("user"), s.cfg.SSO.Seats(), s.cfg.SSO.Now()); err != nil {
 		s.ownerError(w, r, err, "enable owner")
 		return
 	}

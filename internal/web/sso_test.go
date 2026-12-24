@@ -67,7 +67,7 @@ func newSSOEnv(t *testing.T, mode SSOMode) *ssoEnv {
 		t.Fatal(err)
 	}
 	e.cfg = Config{Password: "hunter2", DataDir: dir, Version: "test", SSO: &SSOConfig{Mode: mode, Origin: testOrigin, Provider: p,
-		Domain: testDomain, MaxUsers: 3, SessionIdle: time.Hour, SessionMax: 24 * time.Hour, EmergencyFile: file,
+		Domain: testDomain, MaxUsers: 3, Access: store.Access{Invitations: true}, SessionIdle: time.Hour, SessionMax: 24 * time.Hour, EmergencyFile: file,
 		Now: func() time.Time { return e.now }}}
 	e.restart()
 	return e
@@ -1034,4 +1034,117 @@ func TestSafeNextLength(t *testing.T) {
 	if got := safeNext("/search?q=" + strings.Repeat("a", 5000)); got != "/" {
 		t.Errorf("kept %d bytes", len(got))
 	}
+}
+
+func (e *ssoEnv) allow(names ...string) {
+	e.t.Helper()
+	m := map[string]string{}
+	for _, n := range names {
+		m[n+"@"+testDomain] = strings.ToUpper(n)
+	}
+	e.cfg.SSO.Access = store.Access{Allowed: m}
+	e.restart()
+}
+
+func TestSSOAllowlist(t *testing.T) {
+	e := newSSOEnv(t, SSOEnforced)
+	e.allow()
+	if to := e.browser().signIn(account("ana")); to != "/login?reason=denied" {
+		t.Errorf("empty list: %q", to)
+	}
+	e.allow("ana", "ben")
+	ana, ben := e.browser(), e.browser()
+	if to := ana.signIn(account("ana")); to != "/drives" {
+		t.Fatalf("allowed: %q", to)
+	}
+	eve := e.browser()
+	if to := eve.signIn(account("eve")); to != "/login?reason=denied" || len(eve.cookies) != 0 || len(e.users()) != 1 {
+		t.Errorf("unlisted colleague: %q, cookies %v, users %d", to, eve.cookies, len(e.users()))
+	}
+	if !e.audited(store.ActorAnonymous, "", "google.login", "denied", "not_allowed") {
+		t.Error("refusal not audited")
+	}
+	body := ana.get("/settings/owners").Body.String()
+	if !strings.Contains(body, "ANA") || !strings.Contains(body, "ben@"+testDomain) || strings.Contains(body, "/settings/owners/invite") {
+		t.Error("Owners page: want both addresses and no invitations")
+	}
+	// Nobody can add people over HTTP, the emergency account included.
+	em := e.browser()
+	if rec := em.emergency(emergencyPassword, e.creds.Code(e.now)); rec.Code != 303 {
+		t.Fatalf("emergency = %d", rec.Code)
+	}
+	for _, b := range []*browser{ana, em} {
+		if rec := b.do("POST", "/settings/owners/invite", url.Values{"email": {"eve@" + testDomain}}); rec.Code != 404 && rec.Code != 405 {
+			t.Errorf("invite = %d", rec.Code)
+		}
+	}
+	ben.signIn(account("ben"))
+
+	// Removal ends the session at the restart, and coming back needs a login.
+	e.allow("ana")
+	if ben.loggedIn() || !ana.loggedIn() {
+		t.Error("removal: want ben out and ana in")
+	}
+	if to := e.browser().signIn(account("ben")); to != "/login?reason=denied" {
+		t.Errorf("removed: %q", to)
+	}
+	if !strings.Contains(ana.get("/settings/owners").Body.String(), "not on the allowlist") {
+		t.Error("Owners page does not flag an unlisted owner")
+	}
+	e.allow("ana", "ben")
+	if ben.loggedIn() {
+		t.Error("an old session came back with the address")
+	}
+	if to := ben.signIn(account("ben")); to != "/drives" || len(e.users()) != 2 {
+		t.Errorf("back on the list: %q, %d users", to, len(e.users()))
+	}
+	// The request check does not depend on the restart.
+	e.cfg.SSO.Access = store.Access{Allowed: map[string]string{"ana@" + testDomain: ""}}
+	if ben.loggedIn() {
+		t.Error("an unlisted owner's session is accepted")
+	}
+	e.allow("ana", "ben")
+
+	// Disabled stays disabled while on the list, across restarts.
+	benID := ""
+	for _, u := range e.users() {
+		if u.Email == "ben@"+testDomain {
+			benID = u.ID
+		}
+	}
+	ana.do("POST", "/settings/owners/"+benID+"/disable", nil)
+	e.allow("ana")
+	e.allow("ana", "ben")
+	if to := e.browser().signIn(account("ben")); to != "/login?reason=denied" {
+		t.Errorf("disabled but listed: %q", to)
+	}
+	// Owners who left the list do not take the seats of those on it.
+	e.allow("ana", "cat", "dan")
+	for _, n := range []string{"cat", "dan"} {
+		if to := e.browser().signIn(account(n)); to != "/drives" {
+			t.Errorf("%s: %q", n, to)
+		}
+	}
+	e.allow("ana", "ben")
+	if to := ana.do("POST", "/settings/owners/"+benID+"/enable", nil).Header().Get("Location"); !strings.Contains(to, "msg=") {
+		t.Errorf("enable while cat and dan are off the list: %q", to)
+	}
+	if to := e.browser().signIn(account("ben")); to != "/drives" {
+		t.Errorf("enabled again: %q", to)
+	}
+}
+
+func TestAllowlistConfig(t *testing.T) {
+	e := newSSOEnv(t, SSOEnforced)
+	bad := func(name string, a store.Access) {
+		cfg := e.cfg
+		sso := *cfg.SSO
+		sso.Access = a
+		cfg.SSO = &sso
+		if _, err := New(context.Background(), e.st, cfg, nil); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	bad("both modes", store.Access{Invitations: true, Allowed: map[string]string{"a@x": ""}})
+	bad("too many", store.Access{Allowed: map[string]string{"a@x": "", "b@x": "", "c@x": "", "d@x": ""}})
 }

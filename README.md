@@ -148,7 +148,7 @@ API (bearer token): `POST /api/scans` (bundle body), `GET /api/drives`, `GET /ap
 ### Google Workspace sign-in
 
 By default the web UI has one shared password. With `REPLICANT_SSO` the studio's owners sign in with
-their own Google Workspace accounts instead: by invitation only, with equal access, individual
+their own Google Workspace accounts instead: from a fixed list, with equal access, individual
 sessions that can be ended at once, an audit log, and one separate emergency account. API keys, the
 CLI and the menu bar app work the same in every mode. Setup, cutover, offboarding and recovery are in
 [docs/sso/](docs/sso/README.md); an example deployment is `deploy/docker-compose.sso.yml`.

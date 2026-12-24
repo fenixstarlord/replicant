@@ -9,9 +9,10 @@ Needs a Workspace administrator and separate approval. Nothing here has been don
    the `hd` claim, and Replicant requires an exact match. If staging sign-ins are refused with
    `wrong_domain` in `replicant-server audit`, the claim differs: stop and find out why. Do not
    change `REPLICANT_SSO_DOMAIN` to make it pass.
-2. Security → 2-Step Verification is enforced for the three owners. Replicant relies on it.
+2. Security → 2-Step Verification is enforced for the three owners. Replicant relies on it
+   and cannot check it. If it is not enforced yet, going live needs an explicit decision.
 3. The three owners' primary addresses are `@studio.example`, not aliases or addresses in another domain.
-   Google reports the primary address, and Replicant only invites the approved domain.
+   Google reports the primary address, and the allowlist only accepts the approved domain.
 
 ## Create the clients
 
