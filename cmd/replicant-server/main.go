@@ -95,6 +95,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(newIngestCmd())
 	root.AddCommand(newBackupCmd())
 	root.AddCommand(newHealthzCmd())
+	root.AddCommand(newOwnerCmd(), newEmergencyCmd(), newAuditCmd(), newSSOCmd())
 	return root
 }
 
@@ -184,17 +185,29 @@ func serve(parent context.Context) error {
 	}
 	log.Info("database ready", "path", filepath.Join(dataDir(), "replicant.db"), "fts5_trigram", "ok")
 
-	scheduler := sched.New(st, log, version)
-	scheduler.Start(ctx)
-
 	listen := envOr("REPLICANT_LISTEN", ":8080")
 	open := os.Getenv("REPLICANT_AUTH") == "open"
 	if open && !loopback(listen) {
 		return fmt.Errorf("REPLICANT_AUTH=open needs a loopback listen address (127.0.0.1:port or [::1]:port), got %q", listen)
 	}
+	sso, err := loadSSO(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if open && sso != nil {
+		return errors.New("REPLICANT_AUTH=open cannot be combined with REPLICANT_SSO")
+	}
+	if sso != nil {
+		if err := checkSSOReady(ctx, st, sso, log); err != nil {
+			return err
+		}
+	}
 	if open {
 		log.Warn("authentication is off: anyone who can reach this address can read and change the catalog", "listen", listen)
 	}
+	scheduler := sched.New(st, log, version)
+	scheduler.Start(ctx)
+
 	handler, err := web.New(ctx, st, web.Config{
 		Password:      os.Getenv("REPLICANT_PASSWORD"),
 		PasswordHash:  os.Getenv("REPLICANT_PASSWORD_HASH"),
@@ -205,6 +218,7 @@ func serve(parent context.Context) error {
 		Listen:        listen,
 		PublicURL:     os.Getenv("REPLICANT_PUBLIC_URL"),
 		Open:          open,
+		SSO:           sso,
 	}, log)
 	if err != nil {
 		return err
@@ -243,8 +257,11 @@ func newTokenCmd() *cobra.Command {
 				return err
 			}
 			defer st.Close()
-			plain, id, err := st.CreateToken(cmd.Context(), args[0])
+			plain, id, err := st.CreateTokenBy(cmd.Context(), args[0], "host")
 			if err != nil {
+				return err
+			}
+			if err := auditHost(cmd.Context(), st, "api_key.create", fmt.Sprintf("token:%d", id)); err != nil {
 				return err
 			}
 			addr, src := web.PublicURL(cmd.Context(), st, os.Getenv("REPLICANT_PUBLIC_URL"), envOr("REPLICANT_LISTEN", ":8080"))
@@ -307,6 +324,9 @@ func newTokenCmd() *cobra.Command {
 			}
 			if !gone {
 				return fmt.Errorf("no token with id %d", id)
+			}
+			if err := auditHost(cmd.Context(), st, "api_key.revoke", fmt.Sprintf("token:%d", id)); err != nil {
+				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "token %d revoked\n", id)
 			return nil

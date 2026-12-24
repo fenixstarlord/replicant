@@ -80,7 +80,11 @@ same change unless asked.
 4. **Ingest is one transaction.** A scan lands fully or not at all.
 5. **Metadata only.** No thumbnails, no frame decoding, no transcoding, no moving or deleting
    media. These are explicit v1 non-goals; do not add them "while you're there".
-6. **No multi-user auth.** One password for the UI, API tokens for the CLI. Do not add roles.
+6. **Individual owners, no roles** (2026-12-23, ADR-005; replaces "no multi-user auth"). Google
+   Workspace proves who someone is, a fixed allowlist in the settings decides whether they get in, and every
+   owner has equal access. One local emergency account, API tokens for machines. No public
+   registration, guests, domain-wide access, permission levels, or shared login with other apps. App
+   access never grants anything on the host. Do not add roles.
 7. **Pure Go.** `modernc.org/sqlite` (no cgo) so the Docker build is a plain static binary.
    Phase 1 verified FTS5 with the trigram tokenizer works on it (`internal/store.CheckFTS5Trigram`).
 8. **Clips are media.** Only video and audio files (and the multi-file structures) become
@@ -96,6 +100,7 @@ Follow the layout in `plan.md` exactly:
 ```
 cmd/replicant, cmd/replicant-server
 internal/{bundle,scan,clips,extract/{ffprobe,arri,red,braw,sony,ale,bwf},meta,store,web}
+internal/oidcauth (reusable OIDC sign-in, no Replicant imports), internal/emergency
 testdata/
 ```
 
@@ -186,6 +191,7 @@ go run ./cmd/replicant dump /Volumes/<drive> | head
 go run ./cmd/replicant doctor
 ./start.sh                                          # run replicant-server locally (dev)
 ./build-css.sh                                      # rebuild internal/web/static/app.css after CSS/template edits
+go test -tags browser -run Browser ./internal/web    # SSO flow in Chromium; needs node + playwright
 make dist                                           # linux server binaries + systemd unit in dist/
 docker compose up --build                           # later, once the server is proven
 ```
@@ -393,6 +399,20 @@ context covers the whole command, upload included, so a cancel at any stage exit
   `macos/icon/AppIcon.png` (user-supplied pixel art, 1024 px, masked to the macOS tile);
   `build-app.sh` turns it into the .icns with sips + iconutil. `macos/icon/make-icon.swift` draws
   three code-only alternatives (`r`, `eye`, `figure`) used only when that PNG is absent.
+
+- **Individual sign-in (2026-12-23, ADR-005, docs/sso/):** `REPLICANT_SSO=off|optional|enforced`, off by
+  default and then identical to the old behaviour. `cmd/replicant-server/sso.go` reads the settings
+  and has the `owner`, `emergency`, `audit` and `sso-check` commands; `internal/web/sso.go` has the
+  flow and sessions, `emergency.go` the break-glass login, `audit.go` the audit log. Rules to keep:
+  identity is issuer + subject, never email; `store.Access` (allowlist by default, zero value denies all,
+  invitations only as a separate mode) is checked at sign-in and on every request; sessions are
+  rows, checked on every request too; a bad bearer
+  token never falls back to a cookie; `/api/` answers 401 JSON, never a redirect; every new
+  state-changing route needs an entry in `auditActions` (a test fails otherwise); polling endpoints
+  belong in `backgroundPoll` so they do not keep sessions alive; audit rows hold IDs and codes, never
+  names, paths, or anything from a callback URL; login secrets stay out of the database because
+  backups are downloadable. Tests use `internal/oidcauth/oidctest`, never real Google.
+  **Not deployed**; real Google has not been tried.
 
 ## Open questions (ask the user, don't guess)
 

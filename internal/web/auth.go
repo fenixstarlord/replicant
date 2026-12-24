@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -31,9 +32,17 @@ const identityKey ctxKey = 1
 
 // Identity describes who made an authenticated request.
 type Identity struct {
-	Auth      string // "token", "session", or "open" (no auth configured)
+	Auth      string // "token", "session", "emergency", or "open" (no auth configured)
 	TokenName string
+	TokenID   int64
+	UserID    string // the individual owner; empty for shared-password sessions
+	UserName  string
 }
+
+// Human reports whether the request comes from an individually identified
+// owner or the emergency account, as opposed to a machine or the shared
+// password.
+func (id Identity) Human() bool { return id.UserID != "" || id.Auth == "emergency" }
 
 // IdentityFrom returns the request's identity, if authenticated.
 func IdentityFrom(ctx context.Context) (Identity, bool) {
@@ -130,7 +139,15 @@ func (s *Server) authenticate(r *http.Request) (Identity, error) {
 		if !ok {
 			return Identity{}, errUnauthenticated
 		}
-		return Identity{Auth: "token", TokenName: tok.Name}, nil
+		return Identity{Auth: "token", TokenName: tok.Name, TokenID: tok.ID}, nil
+	}
+	if s.sso != nil {
+		if id, err := s.sessionIdentity(r); err == nil || !errors.Is(err, errUnauthenticated) {
+			return id, err
+		}
+		if s.cfg.SSO.Mode == SSOEnforced {
+			return Identity{}, errUnauthenticated
+		}
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil && s.validSession(c.Value, time.Now()) {
 		return Identity{Auth: "session"}, nil
@@ -144,6 +161,9 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, err := s.authenticate(r)
 		if err != nil {
+			if s.sso != nil && s.refuse(w, r, err) {
+				return
+			}
 			if strings.HasPrefix(r.URL.Path, "/api/") || r.Header.Get("Authorization") != "" {
 				status := http.StatusUnauthorized
 				msg := "authentication required"
@@ -156,9 +176,35 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 				writeError(w, status, msg)
 				return
 			}
-			http.Redirect(w, r, "/login?next="+r.URL.RequestURI(), http.StatusSeeOther)
+			http.Redirect(w, r, loginURL(r), http.StatusSeeOther)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identityKey, id)))
+		r = r.WithContext(context.WithValue(r.Context(), identityKey, id))
+		if s.sso != nil {
+			w.Header().Set("Cache-Control", "no-store")
+			s.serveAudited(w, r, id, next)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
+}
+
+// loginURL is the login page, set to come back to the requested page.
+func loginURL(r *http.Request) string {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return "/login"
+	}
+	return "/login?next=" + url.QueryEscape(r.URL.RequestURI())
+}
+
+// safeNext returns a local path to go to after login. Anything a browser
+// could read as another site becomes "/", and so does anything longer than a
+// real page address, since pending sign-ins keep it in memory.
+func safeNext(next string) string {
+	u, err := url.Parse(next)
+	if err != nil || len(next) > 2048 || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") ||
+		strings.ContainsAny(next, "\\\r\n\t") {
+		return "/"
+	}
+	return next
 }

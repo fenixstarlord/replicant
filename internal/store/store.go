@@ -24,12 +24,15 @@ type Store struct {
 	DB *sql.DB
 }
 
+// busyTimeout is how many milliseconds a write waits for another writer.
+const busyTimeout = "5000"
+
 // Open opens (creating if needed) the SQLite database at path with WAL
 // journaling, a busy timeout, and foreign keys enabled, then applies any
 // pending migrations. Use ":memory:" for an in-memory database.
 func Open(path string) (*Store, error) {
 	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "busy_timeout("+busyTimeout+")")
 	q.Add("_pragma", "foreign_keys(ON)")
 	if path != ":memory:" {
 		q.Add("_pragma", "journal_mode(WAL)")

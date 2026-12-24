@@ -90,7 +90,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(r.PathValue("name"))
 	p := filepath.Join(s.backupDir(), name)
-	if _, err := os.Stat(p); err != nil {
+	if _, err := os.Stat(p); err != nil || filepath.Ext(name) != ".db" {
 		http.NotFound(w, r)
 		return
 	}

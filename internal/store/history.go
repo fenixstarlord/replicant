@@ -2,7 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"time"
 )
@@ -71,14 +75,38 @@ func (s *Store) DiffScans(ctx context.Context, aID, bID int64, limit int) (*Diff
 }
 
 // Backup writes a consistent copy of the database to path using VACUUM INTO.
+// Backups get downloaded and copied around, so the copy leaves out what could
+// log someone in: web sessions, and the key that signs shared-password
+// cookies (a restored server makes a new one). It appears under its final
+// name only once that is done.
 func (s *Store) Backup(ctx context.Context, path string) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
-	// VACUUM INTO refuses to overwrite; the caller picks a fresh name.
-	_, err = s.DB.ExecContext(ctx, `VACUUM INTO ?`, abs)
-	return err
+	if _, err := os.Lstat(abs); err == nil {
+		return fmt.Errorf("backup: %s: %w", abs, fs.ErrExist)
+	}
+	tmp := abs + ".tmp"
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	defer os.Remove(tmp) //nolint:errcheck // gone after the rename
+	if _, err = s.DB.ExecContext(ctx, `VACUUM INTO ?`, tmp); err != nil {
+		return err
+	}
+	// secure_delete overwrites the rows; a plain DELETE leaves their bytes in
+	// the file.
+	db, err := sql.Open("sqlite", "file:"+tmp+"?_pragma=secure_delete(1)")
+	if err != nil {
+		return err
+	}
+	_, err1 := db.ExecContext(ctx, `DELETE FROM web_sessions`)
+	_, err2 := db.ExecContext(ctx, `DELETE FROM settings WHERE key = 'session_secret'`)
+	if err := errors.Join(err1, err2, db.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, abs)
 }
 
 // BackupName returns a timestamped backup file name.
